@@ -96,12 +96,19 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
   const [isMinimized, setIsMinimized] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
-  // Available inboxes for the selected project
-  const availableInboxes = inboxes.filter((i) => i.projectId === projectId);
+  // Available inboxes strictly for the selected project
+  const availableInboxes = useMemo(
+    () => inboxes.filter((i) => i.projectId === projectId),
+    [inboxes, projectId]
+  );
 
   useEffect(() => {
-    if (availableInboxes.length > 0 && (!fromInboxId || !availableInboxes.some((i) => i.id === fromInboxId))) {
-      setFromInboxId(availableInboxes[0].id);
+    if (availableInboxes.length > 0) {
+      if (!fromInboxId || !availableInboxes.some((i) => i.id === fromInboxId)) {
+        setFromInboxId(availableInboxes[0].id);
+      }
+    } else if (fromInboxId) {
+      setFromInboxId('');
     }
   }, [projectId, availableInboxes, fromInboxId]);
 
@@ -115,12 +122,14 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
     if (!isOpen) {
       hydratedOpenRef.current = false;
       setIsMinimized(false);
+      setReplyThreadId(null);
       return;
     }
     // When newly opened, ensure it's not minimized
     setIsMinimized(false);
 
     if (forwardPrefill) {
+      setReplyThreadId(null);
       setProjectId(forwardPrefill.projectId);
       setFromInboxId(forwardPrefill.fromInboxId);
       setToAddress(forwardPrefill.toAddress);
@@ -134,20 +143,25 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
       return;
     }
     if (composePrefill) {
-      if (composePrefill.projectId) setProjectId(composePrefill.projectId);
+      const targetProj = composePrefill.projectId || (selectedProjectId !== 'all' ? selectedProjectId : projects[0]?.id || '');
+      if (targetProj) setProjectId(targetProj);
       if (composePrefill.fromInboxId) setFromInboxId(composePrefill.fromInboxId);
-      if (composePrefill.toAddress) setToAddress(composePrefill.toAddress);
-      if (composePrefill.toName) setToName(composePrefill.toName);
-      if (composePrefill.subject) setSubject(composePrefill.subject);
-      if (composePrefill.body) setBody(composePrefill.body);
-      if (composePrefill.threadId) setReplyThreadId(composePrefill.threadId);
+      setToAddress(composePrefill.toAddress || '');
+      setToName(composePrefill.toName || '');
+      setSubject(composePrefill.subject || '');
+      setBody(composePrefill.body || '');
+      setReplyThreadId(composePrefill.threadId || null);
       if (composePrefill.cc && composePrefill.cc.length > 0) {
         setCcInput(composePrefill.cc.join(', '));
         setShowCcBcc(true);
+      } else {
+        setCcInput('');
       }
       if (composePrefill.bcc && composePrefill.bcc.length > 0) {
         setBccInput(composePrefill.bcc.join(', '));
         setShowCcBcc(true);
+      } else {
+        setBccInput('');
       }
       const prefillHtml = composePrefill.html || (composePrefill.body ? composePrefill.body.replace(/\n/g, '<br>') : '');
       setBodyHtml(prefillHtml);
@@ -158,59 +172,87 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
     }
     if (hydratedOpenRef.current) return;
     hydratedOpenRef.current = true;
-    const draft = getComposeDraft();
-    if (draft) {
-      if (draft.fromInboxId) setFromInboxId(draft.fromInboxId);
-      if (draft.toAddress) setToAddress(draft.toAddress);
-      if (draft.toName) setToName(draft.toName);
-      if (draft.subject) setSubject(draft.subject);
-      if (draft.text) setBody(draft.text);
+    setReplyThreadId(null);
+    const activeProjectForDraft = selectedProjectId !== 'all' ? selectedProjectId : projectId;
+    const draft = getComposeDraft(activeProjectForDraft);
+    const projectInboxesForDraft = inboxes.filter((i) => i.projectId === activeProjectForDraft);
+    if (draft && (!draft.projectId || draft.projectId === activeProjectForDraft)) {
+      if (draft.fromInboxId && projectInboxesForDraft.some((i) => i.id === draft.fromInboxId)) {
+        setFromInboxId(draft.fromInboxId);
+      }
+      setToAddress(draft.toAddress || '');
+      setToName(draft.toName || '');
+      setSubject(draft.subject || '');
+      setBody(draft.text || '');
       const draftHtml = draft.html || (draft.text ? draft.text.replace(/\n/g, '<br>') : '');
       setBodyHtml(draftHtml);
       richEditorRef.current?.replaceContent(draftHtml);
       if (draft.cc) {
         setCcInput(draft.cc);
         setShowCcBcc(true);
+      } else {
+        setCcInput('');
       }
       if (draft.bcc) {
         setBccInput(draft.bcc);
         setShowCcBcc(true);
+      } else {
+        setBccInput('');
       }
     } else {
+      setToAddress('');
+      setToName('');
+      setSubject('');
+      setCcInput('');
+      setBccInput('');
+      setShowCcBcc(false);
       setBody('');
       setBodyHtml('');
       richEditorRef.current?.replaceContent('');
     }
-  }, [isOpen, forwardPrefill, clearForwardPrefill, composePrefill, clearComposePrefill]);
+  }, [isOpen, forwardPrefill, clearForwardPrefill, composePrefill, clearComposePrefill, selectedProjectId, projectId, projects, inboxes]);
 
   const recentSenders = useMemo(() => {
     return contacts
-      .filter((c) => c.isSender)
+      .filter((c) => c.isSender && (!projectId || c.projectIds.includes(projectId)))
       .slice(0, 5);
-  }, [contacts]);
+  }, [contacts, projectId]);
 
+  // Persist compose drafts strictly per-project, and never overwrite fresh compose drafts with popped-out replies
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || replyThreadId) return;
     if (!body.trim() && !bodyHtml.trim() && !subject.trim() && !toAddress.trim()) return;
-    saveComposeDraft({
-      text: body,
-      html: bodyHtml,
-      subject,
-      cc: ccInput,
-      bcc: bccInput,
-      fromInboxId,
-      toAddress,
-      toName,
-    });
-  }, [isOpen, body, bodyHtml, subject, ccInput, bccInput, fromInboxId, toAddress, toName]);
+    saveComposeDraft(
+      {
+        text: body,
+        html: bodyHtml,
+        subject,
+        cc: ccInput,
+        bcc: bccInput,
+        fromInboxId,
+        projectId,
+        toAddress,
+        toName,
+      },
+      projectId
+    );
+  }, [isOpen, replyThreadId, body, bodyHtml, subject, ccInput, bccInput, fromInboxId, projectId, toAddress, toName]);
 
   const mentionSuggestions = useMemo(() => {
     if (!mention) return [];
     const sender = inboxes.find((inbox) => inbox.id === fromInboxId);
+    const exclude = sender?.email ? [sender.email] : [];
+    const scoped = searchContacts(contacts, mention.query, {
+      currentProjectId: projectId,
+      limit: 6,
+      excludeAddresses: exclude,
+      projectOnly: !mention.query.trim(),
+    });
+    if (scoped.length > 0 || mention.query.trim()) return scoped;
     return searchContacts(contacts, mention.query, {
       currentProjectId: projectId,
       limit: 6,
-      excludeAddresses: sender?.email ? [sender.email] : [],
+      excludeAddresses: exclude,
     });
   }, [mention, contacts, projectId, fromInboxId, inboxes]);
 
@@ -229,12 +271,13 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
   const isLiveProvider = canSendFromInbox(currentInbox);
 
   const handleDiscardDraft = () => {
-    clearComposeDraft();
+    clearComposeDraft(projectId);
     setToAddress('');
     setToName('');
     setSubject('');
     setBody('');
     setBodyHtml('');
+    setReplyThreadId(null);
     richEditorRef.current?.replaceContent('');
     setShowAiSuggestion(false);
     setCcInput('');
@@ -327,7 +370,7 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
         return;
       }
 
-      clearComposeDraft();
+      clearComposeDraft(projectId);
       onClose();
       // reset form
       setToAddress('');
@@ -379,7 +422,7 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
       setSendError(saved.error || 'Could not schedule this message.');
       return;
     }
-    clearComposeDraft();
+    clearComposeDraft(projectId);
     setBody('');
     setBodyHtml('');
     richEditorRef.current?.replaceContent('');

@@ -200,6 +200,10 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
                 contact.lastInteractedAt = msgTimestamp;
                 contact.recentSubject = msg.subject || thread.subject;
               }
+              const pId = msg.projectId || thread.projectId;
+              if (pId && !contact.projectIds.includes(pId)) contact.projectIds.push(pId);
+              const iId = msg.inboxId || thread.inboxId;
+              if (iId && !contact.inboxIds.includes(iId)) contact.inboxIds.push(iId);
             }
           }
         }
@@ -224,6 +228,11 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
                 isSender: false,
                 recentSubject: msg.subject || thread.subject,
               });
+            } else {
+              const pId = msg.projectId || thread.projectId;
+              if (pId && !contact.projectIds.includes(pId)) contact.projectIds.push(pId);
+              const iId = msg.inboxId || thread.inboxId;
+              if (iId && !contact.inboxIds.includes(iId)) contact.inboxIds.push(iId);
             }
           }
         }
@@ -264,28 +273,34 @@ export function searchContacts(
     currentProjectId?: string;
     limit?: number;
     excludeAddresses?: string[];
+    projectOnly?: boolean;
   }
 ): Contact[] {
   const limit = options?.limit ?? 8;
   const currentProjectId = options?.currentProjectId;
   const excludeSet = new Set((options?.excludeAddresses || []).map((a) => (a || '').toLowerCase().trim()).filter(Boolean));
 
-  const available = contacts.filter((c) => !excludeSet.has((c.address || '').toLowerCase()));
+  const unexcluded = contacts.filter((c) => !excludeSet.has((c.address || '').toLowerCase()));
+  const projectScoped =
+    options?.projectOnly && currentProjectId
+      ? unexcluded.filter((c) => c.projectIds.includes(currentProjectId))
+      : unexcluded;
+  const available = projectScoped;
   const q = query.trim().toLowerCase();
 
-  // Zero-query: return top recent contacts (prioritizing people who sent emails to user)
+  // Zero-query: return top recent contacts (strictly prioritizing the current project first, then inbound senders)
   if (!q) {
     return available
       .slice()
       .sort((a, b) => {
-        // Inbound senders come first
-        if (a.isSender !== b.isSender) return a.isSender ? -1 : 1;
-        // Same project first
+        // Same project ALWAYS comes first so contacts from another project never leapfrog the active project
         if (currentProjectId) {
           const aProj = a.projectIds.includes(currentProjectId);
           const bProj = b.projectIds.includes(currentProjectId);
           if (aProj !== bProj) return aProj ? -1 : 1;
         }
+        // Inbound senders come first within the same project tier
+        if (a.isSender !== b.isSender) return a.isSender ? -1 : 1;
         // Most recent first
         return new Date(b.lastInteractedAt).getTime() - new Date(a.lastInteractedAt).getTime();
       })
@@ -337,9 +352,9 @@ export function searchContacts(
         matchScore += 150;
       }
 
-      // Bonus: Current project context (+60 pts)
+      // Bonus: Current project context (+250 pts) so active-project contacts rank above other projects
       if (currentProjectId && contact.projectIds.includes(currentProjectId)) {
-        matchScore += 60;
+        matchScore += 250;
       }
 
       // Bonus: Frequency of interaction (+ up to 30 pts)

@@ -212,9 +212,12 @@ export function collapseCrossInboxDuplicates(threads: Thread[]): CrossInboxThrea
   };
   const owner = new Map<string, number>();
   threads.forEach((thread, index) => {
+    // Keep conversations in different projects strictly separated so their messages and participants never merge.
+    const projectScope = thread.projectId || '';
     for (const key of threadMessageKeys(thread)) {
-      const previous = owner.get(key);
-      if (previous === undefined) owner.set(key, index);
+      const scopedKey = `${projectScope}::${key}`;
+      const previous = owner.get(scopedKey);
+      if (previous === undefined) owner.set(scopedKey, index);
       else union(previous, index);
     }
   });

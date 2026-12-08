@@ -2,6 +2,7 @@ import React, { useRef, useEffect, useState, useMemo, useCallback } from 'react'
 import { useInbox } from '../context/InboxContext';
 import { ChannelBadge } from './ChannelBadge';
 import { ReplyComposer } from './ReplyComposer';
+import { ProjectMoveMenu } from './ProjectMoveMenu';
 import { Attachment } from '../types';
 import { deduplicateMessages } from '../utils/mergeThreads';
 import { SpamReview } from './SpamReview';
@@ -38,12 +39,15 @@ import {
   Sparkles,
   Smile,
   ReplyAll,
+  Copy,
+  FolderInput,
 } from 'lucide-react';
 import { getSpamStatus } from '../utils/spam';
 import { getSnoozeUntil, isThreadSnoozed, snoozeTonightIso, snoozeMondayIso } from '../utils/operatorPrefs';
 import { sanitizeEmailHtml } from '../utils/trackerBlocking';
 import { classifyThreadStream } from '../utils/streamClassification';
 import { hasMultipleReplyRecipients, resolveReplyInbox } from '../utils/replyMentions';
+import { parseAddress } from '../utils/contacts';
 import { audienceLabel, formatAddressList } from '../utils/messageHeaders';
 
 function parseEmailBody(text?: string) {
@@ -148,7 +152,6 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
   const {
     activeThread,
     inboxes,
-    projectInboxes,
     gmailSendAs,
     projects,
     setSelectedThreadId,
@@ -157,6 +160,7 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
     markThreadRead,
     deleteThread,
     updateThread,
+    moveThreadToProject,
     reviewThreadSpam,
     snoozeThread,
     snoozeThreadUntil,
@@ -167,6 +171,16 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
     filteredThreads,
     selectAdjacentThread,
   } = useInbox();
+
+  const threadProjectInboxes = useMemo(
+    () => (activeThread ? inboxes.filter((i) => i.projectId === activeThread.projectId) : []),
+    [inboxes, activeThread?.projectId]
+  );
+
+  const allOwnEmails = useMemo(
+    () => inboxes.map((i) => i.email).filter((e): e is string => Boolean(e)),
+    [inboxes]
+  );
 
   const currentThreadIdx = filteredThreads.findIndex((t) => t.id === activeThread?.id);
   const threadPosText = currentThreadIdx >= 0 ? `${currentThreadIdx + 1} of ${filteredThreads.length}` : '';
@@ -194,7 +208,40 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [imagePreview, setImagePreview] = useState<{ threadId: string; attachments: Attachment[]; index: number } | null>(null);
   const [attachmentError, setAttachmentError] = useState('');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeImagePreview = useCallback(() => setImagePreview(null), []);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyEmail = useCallback(async (email: string, key: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const text = email.trim();
+    if (!text) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedKey(key);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedKey(null), 1500);
+    } catch (err) {
+      console.error('Failed to copy email address', err);
+    }
+  }, []);
 
   const rawMsgs = activeThread?.messages || [];
   const msgs = useMemo(() => deduplicateMessages(rawMsgs), [rawMsgs]);
@@ -483,6 +530,42 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
                     <Forward className="w-4 h-4 text-blue-600" />
                     <span>Forward</span>
                   </button>
+
+                  {projects.length > 0 && (
+                    <>
+                      <hr aria-hidden="true" className="my-1 border-slate-100" />
+                      <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        Move to project
+                      </div>
+                      <div className="max-h-48 overflow-y-auto space-y-0.5">
+                        {projects.map((proj) => {
+                          const isCurrent = proj.id === activeThread.projectId;
+                          return (
+                            <button
+                              key={proj.id}
+                              type="button"
+                              onClick={() => {
+                                void moveThreadToProject(activeThread.id, proj.id);
+                                setMobileMoreOpen(false);
+                              }}
+                              className={`w-full text-left px-3 py-2 rounded-xl flex items-center gap-2 cursor-pointer ${
+                                isCurrent
+                                  ? 'bg-blue-50 text-blue-900 font-bold'
+                                  : 'hover:bg-slate-100 text-slate-800'
+                              }`}
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: proj.color }}
+                              />
+                              <span className="truncate flex-1">{proj.name}</span>
+                              {isCurrent && <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
                 </div>
               </>
             )}
@@ -646,6 +729,19 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
           >
             <Forward className="w-5 h-5" />
           </button>
+
+          {/* Move to Project */}
+          {projects.length > 0 && (
+            <ProjectMoveMenu
+              projects={projects}
+              currentProjectId={activeThread.projectId}
+              onSelectProject={(projectId) => void moveThreadToProject(activeThread.id, projectId)}
+              triggerLabel="Move to project"
+              triggerTitle="Move conversation to another project"
+              triggerClassName="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center transition cursor-pointer text-[#444746] hover:text-[#202124] aria-[expanded=true]:bg-blue-50 aria-[expanded=true]:text-blue-700"
+              triggerContent={<FolderInput className="w-5 h-5" />}
+            />
+          )}
         </div>
 
         {/* Right side: Pagination & Reading pane toggle */}
@@ -767,19 +863,40 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
             </button>
           </span>
 
-          {/* Project Label Chip */}
-          {project && (
-            <span
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[12px] font-medium border shrink-0"
-              style={{
-                backgroundColor: `${project.color}15`,
-                borderColor: `${project.color}35`,
-                color: project.color,
-              }}
-            >
-              <span className="w-2 h-2 rounded-full" style={{ backgroundColor: project.color }} />
-              <span>{project.name}</span>
-            </span>
+          {/* Project Label Chip (Click to move to another project) */}
+          {projects.length > 0 && (
+            <ProjectMoveMenu
+              projects={projects}
+              currentProjectId={activeThread.projectId}
+              onSelectProject={(projectId) => void moveThreadToProject(activeThread.id, projectId)}
+              triggerLabel={project ? `Project: ${project.name}. Click to move` : 'Assign to project'}
+              triggerTitle="Click to move this conversation to a different project"
+              triggerStyle={
+                project
+                  ? {
+                      backgroundColor: `${project.color}15`,
+                      borderColor: `${project.color}35`,
+                      color: project.color,
+                    }
+                  : undefined
+              }
+              triggerClassName={
+                project
+                  ? 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[12px] font-medium border shrink-0 cursor-pointer hover:brightness-95 transition'
+                  : 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[12px] font-medium border border-slate-300 bg-slate-50 text-slate-700 shrink-0 cursor-pointer hover:bg-slate-100 transition'
+              }
+              triggerContent={
+                <>
+                  {project ? (
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: project.color }} />
+                  ) : (
+                    <FolderInput className="w-3 h-3" />
+                  )}
+                  <span>{project ? project.name : 'Assign project'}</span>
+                  <ChevronDown className="w-3 h-3 opacity-70" />
+                </>
+              }
+            />
           )}
 
           {/* Purpose-built Stream Chip if not Primary */}
@@ -937,9 +1054,22 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
                           {message.from?.name || message.from?.address || 'Unknown'}
                         </span>
                         {message.from?.address && (
-                          <span className="text-xs text-[#5f6368] font-normal truncate hidden sm:inline">
-                            &lt;{message.from.address}&gt;
-                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => handleCopyEmail(message.from.address, `header-from-${message.id}`, e)}
+                            className="group text-xs text-[#5f6368] hover:text-[#202124] hover:bg-slate-100 rounded px-1 py-0.5 -mx-1 font-normal truncate hidden sm:inline-flex items-center gap-1 cursor-pointer transition select-text"
+                            title={`Click to copy ${message.from.address}`}
+                          >
+                            <span className="truncate">&lt;{message.from.address}&gt;</span>
+                            {copiedKey === `header-from-${message.id}` ? (
+                              <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 shrink-0">
+                                <Check className="w-3 h-3" />
+                                Copied
+                              </span>
+                            ) : (
+                              <Copy className="w-3 h-3 opacity-0 group-hover:opacity-70 shrink-0 transition-opacity" />
+                            )}
+                          </button>
                         )}
                         {isSenderUser && (
                           <span className="px-1.5 py-0.2 rounded bg-blue-100 text-blue-900 font-bold text-[9px] shrink-0">
@@ -966,33 +1096,152 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
                               className="fixed inset-0 z-30"
                               onClick={() => toggleDetailsOpen(message.id)}
                             />
-                            <div className="absolute top-full left-0 mt-1 z-40 w-80 sm:w-96 bg-white rounded-lg shadow-xl border border-slate-200 p-3.5 text-xs text-[#202124] space-y-2 animate-in fade-in zoom-in-95 duration-100">
-                              <div className="grid grid-cols-[70px_1fr] gap-1.5">
+                            <div className="absolute top-full left-0 mt-1 z-40 w-80 sm:w-96 bg-white rounded-lg shadow-xl border border-slate-200 p-3.5 text-xs text-[#202124] space-y-2 select-text animate-in fade-in zoom-in-95 duration-100">
+                              <div className="grid grid-cols-[70px_1fr] gap-1.5 items-start">
                                 <span className="text-[#5f6368] font-medium text-right">from:</span>
-                                <span className="font-semibold text-[#202124]">
-                                  {message.from?.name || message.from?.address}
-                                  {message.from?.address ? ` <${message.from.address}>` : ''}
-                                </span>
+                                <div className="min-w-0 break-words">
+                                  {message.from?.address ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => handleCopyEmail(message.from.address, `details-from-${message.id}`, e)}
+                                      className="group inline-flex flex-wrap items-center gap-1 text-left rounded px-1 py-0.5 -mx-1 -my-0.5 hover:bg-slate-100 cursor-pointer transition"
+                                      title={`Click to copy ${message.from.address}`}
+                                    >
+                                      <span className="font-semibold text-[#202124]">
+                                        {message.from.name && message.from.name !== message.from.address
+                                          ? `${message.from.name} <${message.from.address}>`
+                                          : message.from.address}
+                                      </span>
+                                      {copiedKey === `details-from-${message.id}` ? (
+                                        <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 shrink-0">
+                                          <Check className="w-3 h-3" />
+                                          Copied
+                                        </span>
+                                      ) : (
+                                        <Copy className="w-3 h-3 text-[#5f6368] opacity-0 group-hover:opacity-100 shrink-0 transition-opacity" />
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <span className="font-semibold text-[#202124]">
+                                      {message.from?.name || 'Unknown'}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
-                              <div className="grid grid-cols-[70px_1fr] gap-1.5">
+                              <div className="grid grid-cols-[70px_1fr] gap-1.5 items-start">
                                 <span className="text-[#5f6368] font-medium text-right">to:</span>
-                                <span className="font-normal text-[#202124] break-words min-w-0">
-                                  {(message.to || [])
-                                    .map((t) => (t?.name ? `${t.name} <${t.address}>` : t?.address || ''))
-                                    .filter(Boolean)
-                                    .join(', ') || 'me'}
-                                </span>
+                                <div className="font-normal text-[#202124] break-words min-w-0 flex flex-wrap gap-x-1 gap-y-0.5">
+                                  {(message.to || []).filter((t) => t?.address || t?.name).length > 0 ? (
+                                    (message.to || [])
+                                      .filter((t) => t?.address || t?.name)
+                                      .map((t, tIdx, arr) => {
+                                        const key = `details-to-${message.id}-${tIdx}`;
+                                        const label = t?.name && t?.address && t.name !== t.address
+                                          ? `${t.name} <${t.address}>`
+                                          : t?.address || t?.name || '';
+                                        return (
+                                          <span key={key} className="inline-flex items-center">
+                                            {t?.address ? (
+                                              <button
+                                                type="button"
+                                                onClick={(e) => handleCopyEmail(t.address, key, e)}
+                                                className="group inline-flex items-center gap-1 text-left rounded px-1 py-0.5 -mx-1 -my-0.5 hover:bg-slate-100 cursor-pointer transition break-all"
+                                                title={`Click to copy ${t.address}`}
+                                              >
+                                                <span>{label}</span>
+                                                {copiedKey === key ? (
+                                                  <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 shrink-0">
+                                                    <Check className="w-3 h-3" />
+                                                    Copied
+                                                  </span>
+                                                ) : (
+                                                  <Copy className="w-3 h-3 text-[#5f6368] opacity-0 group-hover:opacity-100 shrink-0 transition-opacity" />
+                                                )}
+                                              </button>
+                                            ) : (
+                                              <span>{label}</span>
+                                            )}
+                                            {tIdx < arr.length - 1 ? <span>,</span> : null}
+                                          </span>
+                                        );
+                                      })
+                                  ) : (
+                                    <span>me</span>
+                                  )}
+                                </div>
                               </div>
                               {ccLine.length > 0 && (
-                                <div className="grid grid-cols-[70px_1fr] gap-1.5">
+                                <div className="grid grid-cols-[70px_1fr] gap-1.5 items-start">
                                   <span className="text-[#5f6368] font-medium text-right">cc:</span>
-                                  <span className="font-normal text-[#202124] break-all">{ccLine.join(', ')}</span>
+                                  <div className="font-normal text-[#202124] break-all min-w-0 flex flex-wrap gap-x-1 gap-y-0.5">
+                                    {ccLine.map((raw, cIdx, arr) => {
+                                      const parsed = parseAddress(raw);
+                                      const key = `details-cc-${message.id}-${cIdx}`;
+                                      const copyAddr = parsed.address || raw;
+                                      return (
+                                        <span key={key} className="inline-flex items-center">
+                                          {copyAddr ? (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => handleCopyEmail(copyAddr, key, e)}
+                                              className="group inline-flex items-center gap-1 text-left rounded px-1 py-0.5 -mx-1 -my-0.5 hover:bg-slate-100 cursor-pointer transition break-all"
+                                              title={`Click to copy ${copyAddr}`}
+                                            >
+                                              <span>{raw}</span>
+                                              {copiedKey === key ? (
+                                                <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 shrink-0">
+                                                  <Check className="w-3 h-3" />
+                                                  Copied
+                                                </span>
+                                              ) : (
+                                                <Copy className="w-3 h-3 text-[#5f6368] opacity-0 group-hover:opacity-100 shrink-0 transition-opacity" />
+                                              )}
+                                            </button>
+                                          ) : (
+                                            <span>{raw}</span>
+                                          )}
+                                          {cIdx < arr.length - 1 ? <span>,</span> : null}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
                                 </div>
                               )}
                               {bccLine.length > 0 && (
-                                <div className="grid grid-cols-[70px_1fr] gap-1.5">
+                                <div className="grid grid-cols-[70px_1fr] gap-1.5 items-start">
                                   <span className="text-[#5f6368] font-medium text-right">bcc:</span>
-                                  <span className="font-normal text-[#202124] break-all">{bccLine.join(', ')}</span>
+                                  <div className="font-normal text-[#202124] break-all min-w-0 flex flex-wrap gap-x-1 gap-y-0.5">
+                                    {bccLine.map((raw, bIdx, arr) => {
+                                      const parsed = parseAddress(raw);
+                                      const key = `details-bcc-${message.id}-${bIdx}`;
+                                      const copyAddr = parsed.address || raw;
+                                      return (
+                                        <span key={key} className="inline-flex items-center">
+                                          {copyAddr ? (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => handleCopyEmail(copyAddr, key, e)}
+                                              className="group inline-flex items-center gap-1 text-left rounded px-1 py-0.5 -mx-1 -my-0.5 hover:bg-slate-100 cursor-pointer transition break-all"
+                                              title={`Click to copy ${copyAddr}`}
+                                            >
+                                              <span>{raw}</span>
+                                              {copiedKey === key ? (
+                                                <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 shrink-0">
+                                                  <Check className="w-3 h-3" />
+                                                  Copied
+                                                </span>
+                                              ) : (
+                                                <Copy className="w-3 h-3 text-[#5f6368] opacity-0 group-hover:opacity-100 shrink-0 transition-opacity" />
+                                              )}
+                                            </button>
+                                          ) : (
+                                            <span>{raw}</span>
+                                          )}
+                                          {bIdx < arr.length - 1 ? <span>,</span> : null}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
                                 </div>
                               )}
                               <div className="grid grid-cols-[70px_1fr] gap-1.5">
@@ -1049,12 +1298,13 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
 
                     {/* Reply icon: defaults to Reply All if there are multiple people on thread/message */}
                     {!isSenderUser && (() => {
-                      const senderInbox = resolveReplyInbox(activeThread, message, inboxes, projectInboxes, gmailSendAs);
-                      const isMsgMultiple = hasMultipleReplyRecipients(activeThread, senderInbox?.email, message);
+                      const senderInbox = resolveReplyInbox(activeThread, message, inboxes, threadProjectInboxes, gmailSendAs);
+                      const ownEmails = senderInbox?.email ? [...allOwnEmails, senderInbox.email] : allOwnEmails;
+                      const isMsgMultiple = hasMultipleReplyRecipients(activeThread, ownEmails, message);
                       return (
                         <button
                           type="button"
-                          onClick={() => requestReply(message)}
+                          onClick={() => requestReply(message, activeThread.id)}
                           className="p-1.5 hover:bg-slate-100 rounded-full hover:text-[#202124] transition cursor-pointer"
                           title={isMsgMultiple ? 'Reply all' : 'Reply'}
                         >
@@ -1217,12 +1467,11 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
                         </span>
                         <button
                           type="button"
-                          onClick={() =>
-                            void updateThread(activeThread.id, {
-                              projectId: activeThread.decision?.selectedChoices.project_route,
-                            })
-                          }
-                          className="px-2 py-0.5 rounded bg-indigo-600 text-white font-medium hover:bg-indigo-700"
+                          onClick={() => {
+                            const route = activeThread.decision?.selectedChoices.project_route;
+                            if (route) void moveThreadToProject(activeThread.id, route);
+                          }}
+                          className="px-2 py-0.5 rounded bg-indigo-600 text-white font-medium hover:bg-indigo-700 cursor-pointer"
                         >
                           Move
                         </button>

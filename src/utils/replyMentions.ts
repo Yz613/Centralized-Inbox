@@ -7,7 +7,26 @@ export interface RecipientChip {
   address: string;
 }
 
-/** Resolves the default inbox account to reply from based on the email address the message was sent to */
+/** Returns targetMessage only when it actually belongs to thread; otherwise falls back to thread's own message. */
+function resolveTargetMessage(thread: Thread, targetMessage?: Message): Message | undefined {
+  const threadMessages = thread.messages || [];
+  if (targetMessage) {
+    const matchesThreadId = !targetMessage.threadId || targetMessage.threadId === thread.id;
+    const existsInThread =
+      threadMessages.length === 0 ||
+      !targetMessage.id ||
+      threadMessages.some((m) => m.id === targetMessage.id);
+    if (matchesThreadId && existsInThread) {
+      return targetMessage;
+    }
+  }
+  return (
+    [...threadMessages].reverse().find((m) => !m.isOutgoing) ||
+    threadMessages[threadMessages.length - 1]
+  );
+}
+
+/** Resolves the default inbox account to reply from based on the email address the message was sent to, strictly respecting the thread's project. */
 export function resolveReplyInbox(
   thread: Thread,
   targetMessage: Message | undefined,
@@ -17,11 +36,13 @@ export function resolveReplyInbox(
 ): InboxAccount | undefined {
   if (!inboxes || inboxes.length === 0) return undefined;
 
-  // 1. Identify the source message to reply to
-  const source =
-    targetMessage ||
-    [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
-    thread.messages?.[thread.messages.length - 1];
+  // Strictly scope project inboxes to THIS thread's projectId (never trust a sidebar project filter from another project)
+  const ownProjectInboxes = thread.projectId
+    ? inboxes.filter((i) => i.projectId === thread.projectId)
+    : (projectInboxes || []);
+
+  // 1. Identify the source message to reply to (guarded against stale messages from another thread/project)
+  const source = resolveTargetMessage(thread, targetMessage);
 
   // 2. Extract candidate recipient emails that the email was sent to
   const candidateEmails: string[] = [];
@@ -49,108 +70,104 @@ export function resolveReplyInbox(
     }
   }
 
-  // 3. Match candidate email directly against connected inboxes
-  for (const email of candidateEmails) {
-    // Prioritize an inbox in the thread's project if available
-    const projectMatch =
-      projectInboxes?.find((i) => (i?.email || '').toLowerCase() === email) ||
-      inboxes.find((i) => i.projectId === thread.projectId && (i?.email || '').toLowerCase() === email);
-    if (projectMatch) return projectMatch;
+  const findInPool = (pool: InboxAccount[]): InboxAccount | undefined => {
+    if (pool.length === 0) return undefined;
 
-    // Check all inboxes
-    const anyMatch = inboxes.find((i) => (i?.email || '').toLowerCase() === email);
-    if (anyMatch) return anyMatch;
-  }
-
-  // 4. Match candidate email against Gmail Send-As aliases if Gmail is connected
-  if (gmailSendAs && gmailSendAs.length > 0) {
+    // A. Match candidate email directly against pool
     for (const email of candidateEmails) {
-      if (gmailSendAs.some((alias) => (alias || '').toLowerCase() === email)) {
-        const gmailInbox = inboxes.find((i) => i.channel === 'gmail');
-        if (gmailInbox) return gmailInbox;
+      const exact = pool.find((i) => (i?.email || '').toLowerCase() === email);
+      if (exact) return exact;
+    }
+
+    // B. Match candidate email against Gmail Send-As aliases if pool has a Gmail inbox
+    if (gmailSendAs && gmailSendAs.length > 0) {
+      for (const email of candidateEmails) {
+        if (gmailSendAs.some((alias) => (alias || '').toLowerCase() === email)) {
+          const gmailInbox = pool.find((i) => i.channel === 'gmail');
+          if (gmailInbox) return gmailInbox;
+        }
       }
     }
-  }
 
-  // 5. Match candidate email that shares the domain of a connected inbox (e.g. unconfigured alias / routing address)
-  const knownDomains = new Set(
-    inboxes
-      .map((i) => (i?.email ? i.email.split('@')[1]?.toLowerCase() : undefined))
-      .filter((d): d is string => Boolean(d))
-  );
-
-  for (const email of candidateEmails) {
-    const domain = email.split('@')[1]?.toLowerCase();
-    if (domain && knownDomains.has(domain)) {
-      const carrier =
-        projectInboxes?.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
-        inboxes.find((i) => i.projectId === thread.projectId && (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
-        inboxes.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
-        (projectInboxes && projectInboxes[0]) ||
-        inboxes[0];
-
-      return {
-        id: `sent-to-${email}`,
-        name: email.split('@')[0],
-        email,
-        channel: carrier?.channel || 'cloudflare',
-        role: carrier?.role || 'general',
-        projectId: thread.projectId || carrier?.projectId || 'default',
-        badgeColor: carrier?.badgeColor || '#3B82F6',
-        unreadCount: 0,
-        status: 'connected',
-        lastSyncedAt: new Date().toISOString(),
-      };
-    }
-  }
-
-  // 6. Match by message inboxId (e.g. BCC or mailing list delivery)
-  if (source?.inboxId) {
-    const match = inboxes.find(
-      (i) => i.id === source.inboxId || (i?.email && (i.email.toLowerCase() === (source.inboxId || '').toLowerCase()))
+    // C. Match candidate email sharing a domain of a pool inbox (unconfigured custom domain alias)
+    const knownDomains = new Set(
+      pool
+        .map((i) => (i?.email ? i.email.split('@')[1]?.toLowerCase() : undefined))
+        .filter((d): d is string => Boolean(d))
     );
-    if (match) return match;
-  }
-
-  // 7. Match by thread inboxId
-  if (thread.inboxId) {
-    const match = inboxes.find(
-      (i) => i.id === thread.inboxId || (i?.email && (i.email.toLowerCase() === (thread.inboxId || '').toLowerCase()))
-    );
-    if (match) return match;
-  }
-
-  // 8. Check any incoming messages in the thread (from newest to oldest)
-  const incomingMessages = [...(thread.messages || [])].reverse().filter((m) => !m.isOutgoing);
-  for (const msg of incomingMessages) {
-    for (const t of msg.to || []) {
-      if (!t?.address) continue;
-      const addr = t.address.trim().toLowerCase();
-      const match = inboxes.find((i) => (i?.email || '').toLowerCase() === addr);
-      if (match) return match;
+    for (const email of candidateEmails) {
+      const domain = email.split('@')[1]?.toLowerCase();
+      if (domain && knownDomains.has(domain)) {
+        const carrier =
+          pool.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
+          pool[0];
+        return {
+          id: `sent-to-${email}`,
+          name: email.split('@')[0],
+          email,
+          channel: carrier?.channel || 'cloudflare',
+          role: carrier?.role || 'general',
+          projectId: thread.projectId || carrier?.projectId || 'default',
+          badgeColor: carrier?.badgeColor || '#3B82F6',
+          unreadCount: 0,
+          status: 'connected',
+          lastSyncedAt: new Date().toISOString(),
+        };
+      }
     }
-    if (msg.inboxId) {
-      const match = inboxes.find(
-        (i) => i.id === msg.inboxId || (i?.email && (i.email.toLowerCase() === (msg.inboxId || '').toLowerCase()))
+
+    // D. Match by message inboxId (e.g. BCC or mailing list delivery)
+    if (source?.inboxId) {
+      const match = pool.find(
+        (i) => i.id === source.inboxId || (i?.email && i.email.toLowerCase() === source.inboxId.toLowerCase())
       );
       if (match) return match;
     }
+
+    // E. Match by thread inboxId
+    if (thread.inboxId) {
+      const match = pool.find(
+        (i) => i.id === thread.inboxId || (i?.email && i.email.toLowerCase() === thread.inboxId.toLowerCase())
+      );
+      if (match) return match;
+    }
+
+    // F. Check any incoming messages in the thread (newest to oldest)
+    const incomingMessages = [...(thread.messages || [])].reverse().filter((m) => !m.isOutgoing);
+    for (const msg of incomingMessages) {
+      for (const t of msg.to || []) {
+        if (!t?.address) continue;
+        const addr = t.address.trim().toLowerCase();
+        const match = pool.find((i) => (i?.email || '').toLowerCase() === addr);
+        if (match) return match;
+      }
+      if (msg.inboxId) {
+        const match = pool.find(
+          (i) => i.id === msg.inboxId || (i?.email && i.email.toLowerCase() === msg.inboxId.toLowerCase())
+        );
+        if (match) return match;
+      }
+    }
+
+    // G. Check thread participants matching pool inbox email
+    for (const p of thread.participants || []) {
+      if (!p?.address) continue;
+      const addr = p.address.trim().toLowerCase();
+      const match = pool.find((i) => (i?.email || '').toLowerCase() === addr);
+      if (match) return match;
+    }
+
+    return undefined;
+  };
+
+  // When this thread's project has its own connected inboxes, ALWAYS stay within this project's inboxes
+  // so replies never silently send from another project's email address.
+  if (ownProjectInboxes.length > 0) {
+    return findInPool(ownProjectInboxes) || ownProjectInboxes[0];
   }
 
-  // 9. Check thread participants matching any inbox email
-  for (const p of thread.participants || []) {
-    if (!p?.address) continue;
-    const addr = p.address.trim().toLowerCase();
-    const match = inboxes.find((i) => (i?.email || '').toLowerCase() === addr);
-    if (match) return match;
-  }
-
-  // 10. Fallback to project inbox or first inbox
-  return (
-    projectInboxes?.find((i) => i.projectId === thread.projectId) ||
-    projectInboxes?.[0] ||
-    inboxes[0]
-  );
+  // Only when the thread's project has no dedicated inboxes yet, fall back across all connected inboxes.
+  return findInPool(inboxes) || inboxes[0];
 }
 
 /** The @token being typed at the caret. Names can include spaces; a newline or a second @ ends it. */
@@ -266,8 +283,7 @@ export function uniqueRecipients(people: RecipientChip[], ownEmails?: string | s
 
 /** Extracts only the single direct sender/recipient to reply to (ignoring others in multi-party threads). */
 export function singleReplyRecipients(thread: Thread, ownEmail?: string | string[], targetMessage?: Message): RecipientChip[] {
-  const latestIncoming = [...(thread.messages || [])].reverse().find((message) => !message.isOutgoing);
-  const source = targetMessage || latestIncoming || thread.messages?.[thread.messages.length - 1];
+  const source = resolveTargetMessage(thread, targetMessage);
   if (source) {
     if (source.isOutgoing) {
       const toPeople = (source.to || []).map((t) => ({ name: t.name || t.address, address: t.address }));
@@ -287,8 +303,7 @@ export function singleReplyRecipients(thread: Thread, ownEmail?: string | string
  * excluding the user's own email.
  */
 export function replyAllRecipients(thread: Thread, ownEmail?: string | string[], targetMessage?: Message): RecipientChip[] {
-  const latestIncoming = [...(thread.messages || [])].reverse().find((message) => !message.isOutgoing);
-  const source = targetMessage || latestIncoming || thread.messages?.[thread.messages.length - 1];
+  const source = resolveTargetMessage(thread, targetMessage);
   const people: RecipientChip[] = [];
   if (source) {
     if (source.isOutgoing) {
@@ -337,8 +352,7 @@ export function hasMultipleReplyRecipients(thread: Thread, ownEmail?: string | s
 }
 
 export function quotedReplyMessage(thread: Thread, targetMessage?: Message) {
-  return targetMessage || [...(thread.messages || [])].reverse().find((message) => !message.isOutgoing)
-    || thread.messages?.[thread.messages.length - 1];
+  return resolveTargetMessage(thread, targetMessage);
 }
 
 /** Add an address to a comma-separated field without duplicating To or Cc. */

@@ -7,6 +7,7 @@ import {
   Clock,
   Inbox as InboxIcon,
   FolderPlus,
+  FolderInput,
   Archive,
   Mail,
   MailOpen,
@@ -17,6 +18,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { SpamBadge } from './SpamReview';
+import { ProjectMoveMenu } from './ProjectMoveMenu';
 import { getSpamStatus } from '../utils/spam';
 import { getSnoozeUntil, snoozeTonightIso } from '../utils/operatorPrefs';
 import { formatScheduleLabel } from '../utils/scheduledMail';
@@ -191,6 +193,7 @@ export const ThreadList: React.FC<ThreadListProps> = ({
     toggleArchive,
     markThreadRead,
     deleteThread,
+    moveThreadToProject,
     snoozeThreadUntil,
     inboxes,
     activeProject,
@@ -212,6 +215,7 @@ export const ThreadList: React.FC<ThreadListProps> = ({
 
   const isMobile = useIsMobile();
   const lastCheckedIndex = useRef<number | null>(null);
+  const [openMoveThreadId, setOpenMoveThreadId] = useState<string | null>(null);
 
   const [renderLimit, setRenderLimit] = useState(ROWS_PER_PAGE);
   const loadMoreRef = useRef<HTMLDivElement | null>(null);
@@ -987,7 +991,9 @@ export const ThreadList: React.FC<ThreadListProps> = ({
 
               {/* Timestamp (high contrast) */}
               <span
-                className={`text-xs font-semibold group-hover:hidden transition-all shrink-0 ${
+                className={`text-xs font-semibold ${
+                  openMoveThreadId === thread.id ? 'hidden' : 'group-hover:hidden'
+                } transition-all shrink-0 ${
                   !thread.isRead
                     ? 'text-[#1f1f1f] font-bold'
                     : 'text-[#202124]'
@@ -997,7 +1003,11 @@ export const ThreadList: React.FC<ThreadListProps> = ({
               </span>
 
               {/* Gmail Hover Quick Actions Toolbar */}
-              <div className="hidden group-hover:flex items-center gap-0.5 animate-in fade-in duration-75">
+              <div
+                className={`${
+                  openMoveThreadId === thread.id ? 'flex' : 'hidden group-hover:flex'
+                } items-center gap-0.5 animate-in fade-in duration-75`}
+              >
                 {viewFilter === 'spam' && (
                   <>
                     <button
@@ -1057,6 +1067,21 @@ export const ThreadList: React.FC<ThreadListProps> = ({
                 >
                   {thread.isRead ? <Mail className="w-3.5 h-3.5" /> : <MailOpen className="w-3.5 h-3.5" />}
                 </button>
+                {projects.length > 0 && (
+                  <ProjectMoveMenu
+                    projects={projects}
+                    currentProjectId={thread.projectId}
+                    onSelectProject={(projectId) => void moveThreadToProject(thread.id, projectId)}
+                    triggerLabel="Move to project"
+                    triggerTitle="Move conversation to another project"
+                    triggerClassName="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-full transition cursor-pointer aria-[expanded=true]:bg-blue-100 aria-[expanded=true]:text-blue-700"
+                    triggerContent={<FolderInput className="w-3.5 h-3.5" />}
+                    stopPropagation={true}
+                    onOpenChange={(open) => {
+                      setOpenMoveThreadId((curr) => (open ? thread.id : curr === thread.id ? null : curr));
+                    }}
+                  />
+                )}
                 <button
                   type="button"
                   onClick={(e) => {

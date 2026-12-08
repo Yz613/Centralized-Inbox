@@ -225,7 +225,18 @@ app.put('/api/threads/:id', (req, res) => {
   const id = req.params.id;
   const idx = localThreads.findIndex((t) => t.id === id);
   if (idx >= 0) {
-    localThreads[idx] = { ...localThreads[idx], ...req.body };
+    const nextProjectId =
+      typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+        ? req.body.projectId.trim()
+        : undefined;
+    const prev = localThreads[idx];
+    localThreads[idx] = {
+      ...prev,
+      ...req.body,
+      ...(nextProjectId && Array.isArray(prev.messages)
+        ? { messages: prev.messages.map((m: any) => ({ ...m, projectId: nextProjectId })) }
+        : {}),
+    };
   }
   res.json({ success: true });
 });

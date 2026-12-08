@@ -134,6 +134,7 @@ export interface ComposerDraft {
   cc?: string;
   bcc?: string;
   fromInboxId?: string;
+  projectId?: string;
   toAddress?: string;
   toName?: string;
   toList?: string;
@@ -144,6 +145,10 @@ const FOLLOWUPS_KEY = 'projectinbox_followups_v1';
 const NOTIF_KEY = 'projectinbox_notifications_v1';
 const SIG_KEY = 'projectinbox_signatures_v1';
 const COMPOSE_DRAFT_KEY = '__compose__';
+
+function composeDraftKey(projectId?: string): string {
+  return projectId && projectId !== 'all' ? `${COMPOSE_DRAFT_KEY}:${projectId}` : COMPOSE_DRAFT_KEY;
+}
 
 export function getDraft(threadId: string): ComposerDraft | undefined {
   return readJson<Record<string, ComposerDraft>>(DRAFTS_KEY, {})[threadId];
@@ -161,16 +166,17 @@ export function clearDraft(threadId: string) {
   writeJson(DRAFTS_KEY, map);
 }
 
-export function getComposeDraft(): ComposerDraft | undefined {
-  return getDraft(COMPOSE_DRAFT_KEY);
+export function getComposeDraft(projectId?: string): ComposerDraft | undefined {
+  return getDraft(composeDraftKey(projectId));
 }
 
-export function saveComposeDraft(draft: ComposerDraft) {
-  saveDraft(COMPOSE_DRAFT_KEY, draft);
+export function saveComposeDraft(draft: ComposerDraft, projectId?: string) {
+  const scopedProjectId = projectId || draft.projectId;
+  saveDraft(composeDraftKey(scopedProjectId), { ...draft, projectId: scopedProjectId });
 }
 
-export function clearComposeDraft() {
-  clearDraft(COMPOSE_DRAFT_KEY);
+export function clearComposeDraft(projectId?: string) {
+  clearDraft(composeDraftKey(projectId));
 }
 
 export function getInboxSignatures(): Record<string, string> {

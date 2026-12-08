@@ -82,14 +82,30 @@ export const ContactAutosuggest: React.FC<ContactAutosuggestProps> = ({
 
   const currentQuery = getCurrentQuery();
 
-  // Compute suggestions based on current query
-  const suggestions = useMemo(() => {
-    if (!isOpen) return [];
-    return searchContacts(contacts, currentQuery, {
-      currentProjectId,
-      limit: 7,
-      excludeAddresses,
-    });
+  // Compute suggestions based on current query.
+  // On empty query (focus), keep suggestions strictly within currentProjectId if that project has contacts,
+  // so contacts from another project never pop up unexpectedly.
+  const { suggestions, isShowingProjectOnly } = useMemo(() => {
+    if (!isOpen) return { suggestions: [], isShowingProjectOnly: false };
+    if (!currentQuery.trim() && currentProjectId) {
+      const scoped = searchContacts(contacts, '', {
+        currentProjectId,
+        limit: 7,
+        excludeAddresses,
+        projectOnly: true,
+      });
+      if (scoped.length > 0) {
+        return { suggestions: scoped, isShowingProjectOnly: true };
+      }
+    }
+    return {
+      suggestions: searchContacts(contacts, currentQuery, {
+        currentProjectId,
+        limit: 7,
+        excludeAddresses,
+      }),
+      isShowingProjectOnly: false,
+    };
   }, [contacts, currentQuery, currentProjectId, excludeAddresses, isOpen]);
 
   // Reset highlight index when suggestions change
@@ -206,7 +222,11 @@ export const ContactAutosuggest: React.FC<ContactAutosuggestProps> = ({
           <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500">
             <span className="font-semibold flex items-center gap-1">
               <Sparkles className="w-3 h-3 text-blue-500" />
-              {!currentQuery.trim() ? 'Recent Contacts & Senders' : 'Matching Contacts'}
+              {!currentQuery.trim()
+                ? isShowingProjectOnly
+                  ? "This Project's Contacts"
+                  : 'Recent Contacts & Senders'
+                : 'Matching Contacts'}
             </span>
             <span className="text-[10px] text-slate-400">↑↓ to navigate · Enter to select</span>
           </div>
@@ -257,11 +277,15 @@ export const ContactAutosuggest: React.FC<ContactAutosuggestProps> = ({
                               </span>
                             )}
 
-                            {currentProjectId && contact.projectIds.includes(currentProjectId) && (
+                            {currentProjectId && contact.projectIds.includes(currentProjectId) ? (
                               <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300 font-semibold text-[10px]">
                                 This Project
                               </span>
-                            )}
+                            ) : currentProjectId && contact.projectIds.length > 0 ? (
+                              <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 font-semibold text-[10px]">
+                                Other Project
+                              </span>
+                            ) : null}
                           </div>
                         </div>
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useInbox } from '../context/InboxContext';
-import { Command, Mail, Search, Star, Archive, RotateCw, Plus, Folder, Inbox, Bell, Clock, CornerUpLeft, Forward, Filter, Layers, Keyboard, Send } from 'lucide-react';
+import { Command, Mail, Search, Star, Archive, RotateCw, Plus, Folder, FolderInput, Inbox, Bell, Clock, CornerUpLeft, Forward, Filter, Layers, Keyboard, Send } from 'lucide-react';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -28,7 +28,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     syncAllInboxes,
     toggleStar,
     toggleArchive,
+    moveThreadToProject,
     selectedThreadId,
+    activeThread,
     setViewFilter,
     requestReply,
     startForward,
@@ -199,6 +201,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     }));
 
+    const moveProjectActions: typeof staticActions = selectedThreadId
+      ? projects
+          .filter((p) => p.id !== activeThread?.projectId)
+          .map((p) => ({
+            id: `move-proj-${p.id}`,
+            label: `Move conversation to project: ${p.name}`,
+            icon: FolderInput,
+            run: () => {
+              void moveThreadToProject(selectedThreadId, p.id);
+              onClose();
+            },
+          }))
+      : [];
+
     const projectActions: typeof staticActions = projects.map((p) => ({
       id: `proj-${p.id}`,
       label: `Open project: ${p.name}`,
@@ -221,7 +237,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     }));
 
-    return [...staticActions, ...mailboxActions, ...projectActions, ...threadActions].filter((item) => {
+    return [...moveProjectActions, ...staticActions, ...mailboxActions, ...projectActions, ...threadActions].filter((item) => {
       if (!q) return true;
       return `${item.label} ${item.hint || ''}`.toLowerCase().includes(q);
     });
@@ -231,6 +247,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     inboxes,
     threads,
     selectedThreadId,
+    activeThread,
     onClose,
     onOpenAccountManager,
     onOpenNewMessage,
@@ -240,6 +257,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     syncAllInboxes,
     toggleArchive,
     toggleStar,
+    moveThreadToProject,
     requestReply,
     startForward,
     snoozeThread,

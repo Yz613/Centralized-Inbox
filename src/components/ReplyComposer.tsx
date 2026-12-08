@@ -60,26 +60,41 @@ interface ReplyComposerProps {
 
 export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) => {
   const {
+    projects,
     inboxes,
-    projectInboxes,
     sendReply,
     scheduleReply,
     isGoogleConnected,
     canSendFromInbox,
     connectGoogleAccount,
     canSendAsInbox,
-    replyFocusToken,
-    replyTargetMessage,
+    replyRequest,
     contacts,
     openComposeToContact,
     startForward,
     gmailSendAs,
   } = useInbox();
 
-  // Find the exact inbox that originally received this message or matching recipient email
+  // Strictly scope project inboxes to THIS thread's project (never the sidebar's selectedProjectId)
+  const threadProjectInboxes = useMemo(
+    () => inboxes.filter((i) => i.projectId === thread.projectId),
+    [inboxes, thread.projectId]
+  );
+
+  const allOwnEmails = useMemo(
+    () => inboxes.map((i) => i.email).filter((e): e is string => Boolean(e)),
+    [inboxes]
+  );
+
+  const projectsById = useMemo(
+    () => new Map(projects.map((p) => [p.id, p])),
+    [projects]
+  );
+
+  // Find the exact inbox that originally received this message or matching recipient email within this project
   const defaultInbox = useMemo(
-    () => resolveReplyInbox(thread, undefined, inboxes, projectInboxes, gmailSendAs),
-    [thread, inboxes, projectInboxes, gmailSendAs]
+    () => resolveReplyInbox(thread, undefined, inboxes, threadProjectInboxes, gmailSendAs),
+    [thread, inboxes, threadProjectInboxes, gmailSendAs]
   );
 
   const [selectedInboxId, setSelectedInboxId] = useState<string>(defaultInbox?.id || '');
@@ -126,16 +141,20 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
   const [mentionIndex, setMentionIndex] = useState(0);
 
   const initializedThreadIdRef = useRef<string | null>(null);
+  const lastProjectIdRef = useRef<string>(thread.projectId);
+  const handledReplyTokenRef = useRef<number>(0);
 
   // Initialize reply composer state on mount or when switching threads
   useEffect(() => {
     if (initializedThreadIdRef.current === thread.id) return;
     initializedThreadIdRef.current = thread.id;
+    lastProjectIdRef.current = thread.projectId;
 
     const targetMsg =
       [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
       thread.messages?.[thread.messages.length - 1];
-    const target = resolveReplyInbox(thread, targetMsg, inboxes, projectInboxes, gmailSendAs);
+    const target = resolveReplyInbox(thread, targetMsg, inboxes, threadProjectInboxes, gmailSendAs);
+    const ownEmailsForTarget = target?.email ? [...allOwnEmails, target.email] : allOwnEmails;
     if (target) {
       setSelectedInboxId(target.id);
     }
@@ -143,27 +162,36 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
     setSubjectText(s.startsWith('Re:') ? s : (s ? `Re: ${s}` : 'Re: (No Subject)'));
 
     const draft = getDraft(thread.id);
-    setCcInput(draft?.cc || '');
-    setBccInput(draft?.bcc || '');
-    setShowCcBcc(Boolean(draft?.cc || draft?.bcc));
-    if (draft && (draft.text?.trim() || draft.html?.trim() || draft.toList || draft.subject)) {
+    const draftHasAuthoredContent = Boolean(
+      draft &&
+        (draft.text?.trim() ||
+          plainTextFromHtml(draft.html || '').trim() ||
+          draft.cc?.trim() ||
+          draft.bcc?.trim())
+    );
+    const draftMatchesProject = !draft?.projectId || draft.projectId === thread.projectId;
+
+    setCcInput(draftHasAuthoredContent ? draft?.cc || '' : '');
+    setBccInput(draftHasAuthoredContent ? draft?.bcc || '' : '');
+    setShowCcBcc(Boolean(draftHasAuthoredContent && (draft?.cc?.trim() || draft?.bcc?.trim())));
+
+    if (draft && draftHasAuthoredContent) {
       const loadedHtml = draft.html || (draft.text ? draft.text.replace(/\n/g, '<br>') : '');
       setReplyHtml(loadedHtml);
-      if (draft.text) setReplyText(draft.text);
+      setReplyText(draft.text || plainTextFromHtml(loadedHtml));
       richEditorRef.current?.replaceContent(loadedHtml);
       if (draft.subject) setSubjectText(draft.subject);
-      if (draft.cc) {
-        setCcInput(draft.cc);
-        setShowCcBcc(true);
+      if (draft.fromInboxId) {
+        const draftInbox = inboxes.find((i) => i.id === draft.fromInboxId);
+        // Only restore a draft's sender inbox if it belongs to this thread's project (or this project has no inboxes)
+        if (
+          draftInbox &&
+          (threadProjectInboxes.length === 0 || draftInbox.projectId === thread.projectId)
+        ) {
+          setSelectedInboxId(draft.fromInboxId);
+        }
       }
-      if (draft.bcc) {
-        setBccInput(draft.bcc);
-        setShowCcBcc(true);
-      }
-      if (draft.fromInboxId && inboxes.some((i) => i.id === draft.fromInboxId)) {
-        setSelectedInboxId(draft.fromInboxId);
-      }
-      if (draft.toList) {
+      if (draft.toList && draft.projectId && draftMatchesProject) {
         const parsedDraftRecipients = splitAddresses(draft.toList)
           .map((raw) => {
             const parsed = parseAddress(raw);
@@ -173,25 +201,45 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
         if (parsedDraftRecipients.length > 0) {
           setToRecipients(parsedDraftRecipients);
         } else {
-          setToRecipients(defaultReplyRecipients(thread, target?.email, targetMsg));
+          setToRecipients(defaultReplyRecipients(thread, ownEmailsForTarget, targetMsg));
         }
       } else {
-        setToRecipients(defaultReplyRecipients(thread, target?.email, targetMsg));
+        setToRecipients(defaultReplyRecipients(thread, ownEmailsForTarget, targetMsg));
       }
     } else {
       setReplyText('');
       setReplyHtml('');
       richEditorRef.current?.replaceContent('');
-      setToRecipients(defaultReplyRecipients(thread, target?.email, targetMsg));
+      setToRecipients(defaultReplyRecipients(thread, ownEmailsForTarget, targetMsg));
     }
     setToInput('');
     setMention(null);
     setQuoteOpen(true);
   }, [thread.id]);
 
+  // If this thread is moved to another project while open, immediately switch the sender inbox to the new project's inbox
   useEffect(() => {
+    if (lastProjectIdRef.current === thread.projectId) return;
+    lastProjectIdRef.current = thread.projectId;
+    const targetMsg =
+      [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
+      thread.messages?.[thread.messages.length - 1];
+    const nextTarget = resolveReplyInbox(thread, targetMsg, inboxes, threadProjectInboxes, gmailSendAs);
+    if (nextTarget) {
+      setSelectedInboxId(nextTarget.id);
+    }
+  }, [thread.projectId, thread, inboxes, threadProjectInboxes, gmailSendAs]);
+
+  // Only persist a draft when the user actually authored content (never save empty default recipients)
+  useEffect(() => {
+    const hasAuthoredContent = Boolean(
+      replyText.trim() ||
+        plainTextFromHtml(replyHtml).trim() ||
+        ccInput.trim() ||
+        bccInput.trim()
+    );
+    if (!hasAuthoredContent) return;
     const toList = toRecipients.map((person) => person.address).join(', ');
-    if (!replyText.trim() && !replyHtml.trim() && !ccInput && !bccInput && !toList) return;
     saveDraft(thread.id, {
       text: replyText,
       html: replyHtml,
@@ -199,34 +247,44 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
       cc: ccInput,
       bcc: bccInput,
       fromInboxId: selectedInboxId,
+      projectId: thread.projectId,
       toList,
     });
-  }, [replyText, replyHtml, subjectText, ccInput, bccInput, selectedInboxId, thread.id, toRecipients]);
+  }, [replyText, replyHtml, subjectText, ccInput, bccInput, selectedInboxId, thread.id, thread.projectId, toRecipients]);
 
+  // Only honor reply requests explicitly addressed to THIS thread
   useEffect(() => {
-    if (!replyFocusToken) return;
+    if (!replyRequest || replyRequest.threadId !== thread.id) return;
+    if (replyRequest.token === handledReplyTokenRef.current) return;
+    handledReplyTokenRef.current = replyRequest.token;
+
     setIsCollapsed(false);
+    const requestedMsg =
+      replyRequest.message && (!replyRequest.message.threadId || replyRequest.message.threadId === thread.id)
+        ? replyRequest.message
+        : undefined;
     const targetMsg =
-      replyTargetMessage ||
+      requestedMsg ||
       [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
       thread.messages?.[thread.messages.length - 1];
-    const target = resolveReplyInbox(thread, targetMsg, inboxes, projectInboxes, gmailSendAs);
+    const target = resolveReplyInbox(thread, targetMsg, inboxes, threadProjectInboxes, gmailSendAs);
     if (target) {
       setSelectedInboxId(target.id);
     }
-    const recipients = defaultReplyRecipients(thread, target?.email, targetMsg);
+    const ownEmailsForTarget = target?.email ? [...allOwnEmails, target.email] : allOwnEmails;
+    const recipients = defaultReplyRecipients(thread, ownEmailsForTarget, targetMsg);
     if (recipients.length > 0) {
       setToRecipients(recipients);
     }
     window.setTimeout(() => richEditorRef.current?.focus(), 40);
-  }, [replyFocusToken]);
+  }, [replyRequest, thread, inboxes, threadProjectInboxes, gmailSendAs, allOwnEmails]);
 
   const activeSenderInbox: InboxAccount | undefined = useMemo(() => {
     const found = inboxes.find((i) => i.id === selectedInboxId);
     if (found) return found;
     if (selectedInboxId.startsWith('sent-to-')) {
       const email = selectedInboxId.replace(/^sent-to-/, '');
-      const carrier = defaultInbox || inboxes[0];
+      const carrier = defaultInbox || threadProjectInboxes[0] || inboxes[0];
       return {
         id: selectedInboxId,
         name: email.split('@')[0],
@@ -241,26 +299,38 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
       };
     }
     return defaultInbox;
-  }, [inboxes, selectedInboxId, defaultInbox, thread.projectId]);
+  }, [inboxes, selectedInboxId, defaultInbox, threadProjectInboxes, thread.projectId]);
   const isChatChannel = false;
+
+  const excludeOwnEmails = useMemo(
+    () => (activeSenderInbox?.email ? [...allOwnEmails, activeSenderInbox.email] : allOwnEmails),
+    [allOwnEmails, activeSenderInbox?.email]
+  );
 
   const recipientParticipant = toRecipients[0] || thread.participants.find(
     (p) => p.address !== activeSenderInbox?.email
   ) || thread.participants[0];
-  const everyoneOnReply = replyAllRecipients(thread, activeSenderInbox?.email);
+  const everyoneOnReply = replyAllRecipients(thread, excludeOwnEmails);
   const quotedMessage = quotedReplyMessage(thread);
   const mentionPool = useMemo(
-    () => mergeMentionContacts(contacts, replyAllRecipients(thread), thread.projectId),
-    [contacts, thread]
+    () => mergeMentionContacts(contacts, replyAllRecipients(thread, excludeOwnEmails), thread.projectId),
+    [contacts, thread, excludeOwnEmails]
   );
   const mentionSuggestions = useMemo(() => {
     if (!mention) return [];
+    const scoped = searchContacts(mentionPool, mention.query, {
+      currentProjectId: thread.projectId,
+      limit: 6,
+      excludeAddresses: excludeOwnEmails,
+      projectOnly: !mention.query.trim(),
+    });
+    if (scoped.length > 0 || mention.query.trim()) return scoped;
     return searchContacts(mentionPool, mention.query, {
       currentProjectId: thread.projectId,
       limit: 6,
-      excludeAddresses: activeSenderInbox?.email ? [activeSenderInbox.email] : [],
+      excludeAddresses: excludeOwnEmails,
     });
-  }, [mention, mentionPool, thread.projectId, activeSenderInbox?.email]);
+  }, [mention, mentionPool, thread.projectId, excludeOwnEmails]);
 
   const isLiveProvider = canSendFromInbox(activeSenderInbox);
 
@@ -527,8 +597,9 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
     const targetMsg =
       [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
       thread.messages?.[thread.messages.length - 1];
-    const target = resolveReplyInbox(thread, targetMsg, inboxes, projectInboxes, gmailSendAs);
-    const defaultRecipients = defaultReplyRecipients(thread, target?.email || activeSenderInbox?.email, targetMsg);
+    const target = resolveReplyInbox(thread, targetMsg, inboxes, threadProjectInboxes, gmailSendAs);
+    const ownEmailsForTarget = target?.email ? [...allOwnEmails, target.email] : excludeOwnEmails;
+    const defaultRecipients = defaultReplyRecipients(thread, ownEmailsForTarget, targetMsg);
     const isMultiple = defaultRecipients.length > 1;
 
     return (
@@ -570,7 +641,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
                 if (target) {
                   setSelectedInboxId(target.id);
                 }
-                setToRecipients(singleReplyRecipients(thread, target?.email || activeSenderInbox?.email, targetMsg));
+                setToRecipients(singleReplyRecipients(thread, ownEmailsForTarget, targetMsg));
                 setIsCollapsed(false);
                 window.setTimeout(() => richEditorRef.current?.focus(), 50);
               }}
@@ -629,23 +700,28 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
               onChange={(e) => setSelectedInboxId(e.target.value)}
               className="appearance-none bg-slate-100 border border-slate-300 rounded-full py-1.5 pl-3 pr-8 text-xs font-bold text-[#1f1f1f] focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
-              {/* Prioritize inboxes of this project */}
-              <optgroup label="This Project's Inboxes">
-                {projectInboxes.map((inbox) => (
-                  <option key={inbox.id} value={inbox.id}>
-                    {inbox.email} ({inbox.name} - {inbox.channel.toUpperCase()})
-                  </option>
-                ))}
-              </optgroup>
+              {/* Strictly prioritize inboxes belonging to THIS thread's project */}
+              {threadProjectInboxes.length > 0 && (
+                <optgroup label={`${projectsById.get(thread.projectId)?.name || 'This Project'} Inboxes`}>
+                  {threadProjectInboxes.map((inbox) => (
+                    <option key={inbox.id} value={inbox.id}>
+                      {inbox.email} ({inbox.name} - {inbox.channel.toUpperCase()})
+                    </option>
+                  ))}
+                </optgroup>
+              )}
               {inboxes.filter((i) => i.projectId !== thread.projectId).length > 0 && (
-                <optgroup label="Other Account Inboxes">
+                <optgroup label="Other Project Inboxes">
                   {inboxes
                     .filter((i) => i.projectId !== thread.projectId)
-                    .map((inbox) => (
-                      <option key={inbox.id} value={inbox.id}>
-                        {inbox.email} ({inbox.name})
-                      </option>
-                    ))}
+                    .map((inbox) => {
+                      const otherProjectName = projectsById.get(inbox.projectId)?.name;
+                      return (
+                        <option key={inbox.id} value={inbox.id}>
+                          {inbox.email} ({inbox.name}{otherProjectName ? ` · ${otherProjectName}` : ''})
+                        </option>
+                      );
+                    })}
                 </optgroup>
               )}
               {!inboxes.some((i) => i.id === selectedInboxId) && activeSenderInbox && (
@@ -666,6 +742,12 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
               showRole={true}
               size="sm"
             />
+          )}
+          {activeSenderInbox && threadProjectInboxes.length > 0 && activeSenderInbox.projectId !== thread.projectId && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-semibold">
+              <AlertCircle className="w-3 h-3 shrink-0" />
+              <span>Different project inbox</span>
+            </span>
           )}
           {activeSenderInbox && isGoogleConnected && (
             <span className="text-xs text-[#3c4043] font-semibold">
@@ -957,7 +1039,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
                 onSelectContact={(contact) => addToRecipient({ name: contact.name, address: contact.address })}
                 placeholder={toRecipients.length ? 'Add someone' : 'Name or email'}
                 mode="single"
-                excludeAddresses={[...toRecipients.map((person) => person.address), activeSenderInbox?.email || ''].filter(Boolean)}
+                excludeAddresses={[...toRecipients.map((person) => person.address), ...excludeOwnEmails].filter(Boolean)}
                 className="w-full border-0 bg-transparent px-1 py-1 text-xs text-[#1f1f1f] placeholder:text-slate-500 focus:outline-none focus:ring-0"
                 onInputKeyDown={(event) => {
                   if ((event.key === 'Enter' || event.key === ',' || event.key === 'Tab') && toInput.trim()) {
@@ -985,11 +1067,18 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
               <button
                 type="button"
                 onClick={() => {
+                  const requestedMsg =
+                    replyRequest &&
+                    replyRequest.threadId === thread.id &&
+                    replyRequest.message &&
+                    (!replyRequest.message.threadId || replyRequest.message.threadId === thread.id)
+                      ? replyRequest.message
+                      : undefined;
                   const targetMsg =
-                    replyTargetMessage ||
+                    requestedMsg ||
                     [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
                     thread.messages?.[thread.messages.length - 1];
-                  setToRecipients(singleReplyRecipients(thread, activeSenderInbox?.email, targetMsg));
+                  setToRecipients(singleReplyRecipients(thread, excludeOwnEmails, targetMsg));
                 }}
                 className="text-slate-500 hover:text-black font-semibold"
                 title="Only reply to the sender and remove other recipients"

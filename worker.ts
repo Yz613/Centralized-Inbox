@@ -520,26 +520,37 @@ app.put('/api/threads/:id', async (c) => {
     const id = c.req.param('id');
     const b = await c.req.json();
     const tagsJson = b.tags ? JSON.stringify(b.tags) : null;
-    await c.env.DB.prepare(
-      `UPDATE threads SET
-        subject = COALESCE(?, subject),
-        project_id = COALESCE(?, project_id),
-        tags_json = COALESCE(?, tags_json),
-        updated_at = ?
-       WHERE id = ?`
-    )
-      .bind(b.subject ?? null, b.projectId ?? null, tagsJson, new Date().toISOString(), id)
-      .run();
+    const nextProjectId = typeof b.projectId === 'string' && b.projectId.trim() ? b.projectId.trim() : null;
+    const now = new Date().toISOString();
 
-    if (b.projectId) {
+    const statements = [
+      c.env.DB.prepare(
+        `UPDATE threads SET
+          subject = COALESCE(?, subject),
+          project_id = COALESCE(?, project_id),
+          tags_json = COALESCE(?, tags_json),
+          updated_at = ?
+         WHERE id = ?`
+      ).bind(b.subject ?? null, nextProjectId, tagsJson, now, id),
+    ];
+
+    if (nextProjectId) {
+      statements.push(
+        c.env.DB.prepare('UPDATE messages SET project_id = ? WHERE thread_id = ?').bind(nextProjectId, id)
+      );
+    }
+
+    await c.env.DB.batch(statements);
+
+    if (nextProjectId) {
       await recordDecisionFeedback(c.env.DB, {
         threadId: id,
         eventType: 'project_moved',
-        eventData: { newProjectId: b.projectId },
+        eventData: { newProjectId: nextProjectId },
       });
     }
 
-    return c.json({ success: true });
+    return c.json({ success: true, projectId: nextProjectId || undefined });
   } catch (err: any) {
     return c.json({ error: 'Failed to update thread', details: err?.message }, 500);
   }
@@ -756,33 +767,73 @@ app.post('/api/mail/send', async (c) => {
       }
     }
 
-    // Dispatch via SMTP if password/appPassword is provided
+    // Dispatch via Resend API or SMTP if password/appPassword is provided
     if (pwd) {
-      const isZoho = email.toLowerCase().includes('zoho') || (host && host.includes('zoho'));
-      host = host || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com');
-      port = port || 465;
+      const isResend = String(pwd).startsWith('re_') || (host && String(host).toLowerCase().includes('resend'));
+      if (isResend) {
+        const headers: Record<string, string> = {};
+        if (inReplyTo) headers['In-Reply-To'] = String(inReplyTo);
+        if (references) headers.References = Array.isArray(references) ? references.filter(Boolean).join(' ') : String(references);
+        const files = (Array.isArray(attachments) ? attachments : [])
+          .filter((file: any) => file?.contentBase64)
+          .map((file: any) => ({
+            content: String(file.contentBase64).replace(/\s+/g, ''),
+            filename: String(file.name || file.filename || 'attachment').replace(/[\r\n"]/g, ''),
+          }));
+        try {
+          const resendRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${String(pwd).trim()}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: senderName ? `${senderName} <${email}>` : email,
+              to: toList,
+              ...(ccList.length ? { cc: ccList } : {}),
+              ...(bccList.length ? { bcc: bccList } : {}),
+              subject: subject || 'No Subject',
+              text: text || body || '',
+              ...(html ? { html } : {}),
+              ...(Object.keys(headers).length ? { headers } : {}),
+              ...(files.length ? { attachments: files } : {}),
+            }),
+          });
+          const resendData: any = await resendRes.json().catch(() => ({}));
+          if (!resendRes.ok) {
+            return c.json({ success: false, message: resendData?.message || `Resend error (${resendRes.status})` }, 502);
+          }
+          sendResult = { success: true, messageId: resendData?.id };
+        } catch (resendErr: any) {
+          return c.json({ success: false, message: resendErr?.message || 'Failed to send email via Resend' }, 502);
+        }
+      } else {
+        const isZoho = email.toLowerCase().includes('zoho') || (host && host.includes('zoho'));
+        host = host || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com');
+        port = port || 465;
 
-      try {
-        sendResult = await sendSmtpEmail({
-          config: {
-            email,
-            password: pwd,
-            imapHost: '',
-            smtpHost: host,
-            smtpPort: port,
-          },
-          to: toList,
-          cc: ccList,
-          bcc: bccList,
-          subject: subject || 'No Subject',
-          text: text || body || '',
-          html,
-          inReplyTo,
-          references,
-          attachments,
-        });
-      } catch (smtpErr: any) {
-        return c.json({ success: false, message: smtpErr?.message || 'Failed to send email via SMTP' }, 500);
+        try {
+          sendResult = await sendSmtpEmail({
+            config: {
+              email,
+              password: pwd,
+              imapHost: '',
+              smtpHost: host,
+              smtpPort: port,
+            },
+            to: toList,
+            cc: ccList,
+            bcc: bccList,
+            subject: subject || 'No Subject',
+            text: text || body || '',
+            html,
+            inReplyTo,
+            references,
+            attachments,
+          });
+        } catch (smtpErr: any) {
+          return c.json({ success: false, message: smtpErr?.message || 'Failed to send email via SMTP' }, 500);
+        }
       }
     }
 

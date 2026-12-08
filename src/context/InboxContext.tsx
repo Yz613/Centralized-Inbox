@@ -29,6 +29,9 @@ import {
   toggleFollowUp as persistToggleFollowUp,
   getInboxSignatures,
   setInboxSignature,
+  getDraft,
+  saveDraft,
+  clearDraft,
   FollowUp,
 } from '../utils/operatorPrefs';
 import { disablePhoneAlerts, enablePhoneAlerts, phoneAlertFailure, phoneAlertStatusHint, preparePhoneAlerts, reportPushFailure, showForegroundNotification } from '../utils/webPushClient';
@@ -144,6 +147,8 @@ interface InboxContextType {
   editingInbox: InboxAccount | null;
   setEditingInbox: (inbox: InboxAccount | null) => void;
   updateThread: (threadId: string, updates: Partial<Thread>) => Promise<void>;
+  moveThreadToProject: (threadId: string, projectId: string) => Promise<void>;
+  moveThreadsToProject: (threadIds: string[], projectId: string) => Promise<void>;
   reviewThreadSpam: (threadId: string, status: 'suspected' | 'not_spam') => Promise<void>;
   addInbox: (data: {
     name: string;
@@ -176,7 +181,8 @@ interface InboxContextType {
   gmailSendAs: string[];
   canSendAsInbox: (email?: string) => boolean;
   refreshGmailSendAs: () => Promise<void>;
-  requestReply: (message?: Message) => void;
+  requestReply: (message?: Message, threadId?: string) => void;
+  replyRequest: { threadId: string; message: Message | null; token: number } | null;
   replyFocusToken: number;
   replyTargetMessage: Message | null;
   forwardPrefill: {
@@ -328,6 +334,9 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     userInteractedRef.current = true;
     setSelectedThreadIdState((curr) => {
       const next = typeof idOrUpdater === 'function' ? idOrUpdater(curr) : idOrUpdater;
+      if (next !== curr) {
+        setReplyRequest(null);
+      }
       if (next === null) {
         userDismissedRef.current = true;
       } else {
@@ -419,8 +428,10 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const scheduledFlushRef = useRef(false);
   const [undoToast, setUndoToast] = useState<{ label: string } | null>(null);
   const [gmailSendAs, setGmailSendAs] = useState<string[]>([]);
-  const [replyFocusToken, setReplyFocusToken] = useState(0);
-  const [replyTargetMessage, setReplyTargetMessage] = useState<Message | null>(null);
+  const [replyRequest, setReplyRequest] = useState<{ threadId: string; message: Message | null; token: number } | null>(null);
+  const replyRequestSeqRef = useRef(0);
+  const replyFocusToken = replyRequest?.token ?? 0;
+  const replyTargetMessage = replyRequest?.message ?? null;
   const [forwardPrefill, setForwardPrefill] = useState<{
     projectId: string;
     fromInboxId: string;
@@ -443,17 +454,24 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     isReply?: boolean;
   } | null>(null);
 
-  // Only recompute contacts when message inventory or senders change, not on read/star/archive flags
+  // Recompute contacts when message inventory, senders, or project assignments change (not on read/star/archive flags)
   const messageVersion = useMemo(() => {
     let msgCount = 0;
     let latestTs = '';
+    const projectCounts = new Map<string, number>();
     for (const t of threads) {
       msgCount += t.messages?.length || 0;
       if (t.lastMessageTimestamp > latestTs) {
         latestTs = t.lastMessageTimestamp;
       }
+      const pKey = t.projectId || '';
+      projectCounts.set(pKey, (projectCounts.get(pKey) || 0) + 1);
     }
-    return `${threads.length}:${msgCount}:${latestTs}`;
+    const projectSig = Array.from(projectCounts.entries())
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(',');
+    return `${threads.length}:${msgCount}:${latestTs}:${projectSig}`;
   }, [threads]);
 
   const contacts = useMemo(() => {
@@ -790,6 +808,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setSelectedProjectId(projId);
     setSelectedInboxId('all');
     setSelectedRole('all');
+    setReplyRequest(null);
     const isDesktopSplit =
       typeof window !== 'undefined' &&
       window.innerWidth >= 1024 &&
@@ -2117,12 +2136,19 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     fetch(`/api/inboxes/${inboxId}`, { method: 'DELETE' }).catch(() => {});
   }, []);
 
-  // Update thread (custom subject/title, tags)
+  // Update thread (custom subject/title, tags, projectId)
   const updateThread = useCallback(async (threadId: string, updates: Partial<Thread>) => {
+    if (updates.projectId) {
+      mailGenerationRef.current += 1;
+    }
     setThreads((prev) =>
       prev.map((t) => {
         if (t.id === threadId) {
-          const updated = { ...t, ...updates };
+          const nextMessages =
+            updates.projectId && Array.isArray(t.messages)
+              ? t.messages.map((m) => ({ ...m, projectId: updates.projectId! }))
+              : t.messages;
+          const updated = { ...t, ...updates, messages: nextMessages };
           fetch(`/api/threads/${threadId}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -2134,6 +2160,92 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       })
     );
   }, []);
+
+  const moveThreadsToProject = useCallback(
+    async (threadIds: string[], targetProjectId: string) => {
+      if (!targetProjectId) return;
+      const targetProject = projects.find((p) => p.id === targetProjectId);
+      const ids =
+        selectedInboxId === 'all'
+          ? threadIds.flatMap((id) => threadMemberIdsMapRef.current.get(id) || [id])
+          : threadIds;
+      const idSet = new Set(ids);
+      const snapshots = threadsRef.current.filter((t) => idSet.has(t.id) && t.projectId !== targetProjectId);
+      if (snapshots.length === 0) return;
+
+      const movingIds = new Set(snapshots.map((s) => s.id));
+      mailGenerationRef.current += 1;
+
+      setThreads((prev) =>
+        prev.map((t) =>
+          movingIds.has(t.id)
+            ? {
+                ...t,
+                projectId: targetProjectId,
+                messages: (t.messages || []).map((m) => ({ ...m, projectId: targetProjectId })),
+              }
+            : t
+        )
+      );
+      setSelectedThreadIds((prev) => prev.filter((id) => !movingIds.has(id)));
+
+      // Clear stale sender inbox from any saved draft on moved threads so replies default to the new project's inbox
+      for (const id of movingIds) {
+        const existingDraft = getDraft(id);
+        if (existingDraft) {
+          if (existingDraft.text?.trim() || existingDraft.html?.trim() || existingDraft.cc?.trim() || existingDraft.bcc?.trim()) {
+            saveDraft(id, { ...existingDraft, projectId: targetProjectId, fromInboxId: undefined });
+          } else {
+            clearDraft(id);
+          }
+        }
+      }
+
+      const persistMove = (pairs: { id: string; projectId: string }[]) => {
+        for (const pair of pairs) {
+          fetch(`/api/threads/${encodeURIComponent(pair.id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projectId: pair.projectId }),
+          }).catch((err) => console.warn('D1 thread move error:', err));
+        }
+      };
+
+      persistMove(snapshots.map((s) => ({ id: s.id, projectId: targetProjectId })));
+
+      const projectLabel = targetProject?.name || 'project';
+      const count = new Set(threadIds).size;
+      armUndo(
+        count === 1
+          ? `Moved conversation to ${projectLabel}`
+          : `Moved ${count} conversations to ${projectLabel}`,
+        () => {
+          mailGenerationRef.current += 1;
+          setThreads((prev) =>
+            prev.map((t) => {
+              const snap = snapshots.find((s) => s.id === t.id);
+              if (!snap) return t;
+              return {
+                ...t,
+                projectId: snap.projectId,
+                messages: (t.messages || []).map((m) => ({ ...m, projectId: snap.projectId })),
+              };
+            })
+          );
+          persistMove(snapshots.map((s) => ({ id: s.id, projectId: s.projectId })));
+        },
+        () => {}
+      );
+    },
+    [projects, selectedInboxId, armUndo]
+  );
+
+  const moveThreadToProject = useCallback(
+    async (threadId: string, targetProjectId: string) => {
+      await moveThreadsToProject([threadId], targetProjectId);
+    },
+    [moveThreadsToProject]
+  );
 
   const reviewThreadSpam = useCallback(async (threadId: string, spamStatus: 'suspected' | 'not_spam') => {
     const response = await fetch(`/api/threads/${encodeURIComponent(threadId)}/spam-review`, {
@@ -2221,17 +2333,27 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [gmailSendAs]
   );
 
-  const requestReply = useCallback((message?: Message) => {
-    setReplyTargetMessage(message || null);
-    setReplyFocusToken((n) => n + 1);
-  }, []);
+  const requestReply = useCallback(
+    (message?: Message, threadId?: string) => {
+      const targetThreadId = threadId || message?.threadId || selectedThreadId;
+      if (!targetThreadId) return;
+      replyRequestSeqRef.current += 1;
+      setReplyRequest({
+        threadId: targetThreadId,
+        message: message || null,
+        token: replyRequestSeqRef.current,
+      });
+    },
+    [selectedThreadId]
+  );
 
   const startForward = useCallback(
     (threadId?: string) => {
       const thread = threads.find((t) => t.id === (threadId || selectedThreadId));
       if (!thread) return;
       const last = thread.messages[thread.messages.length - 1];
-      const targetInbox = resolveReplyInbox(thread, last, inboxes, undefined, gmailSendAs);
+      const threadProjectInboxes = inboxes.filter((i) => i.projectId === thread.projectId);
+      const targetInbox = resolveReplyInbox(thread, last, inboxes, threadProjectInboxes, gmailSendAs);
       const forwardBody = last
         ? `\n\n---------- Forwarded message ----------\nFrom: ${last.from.name} <${last.from.address}>\nDate: ${new Date(last.timestamp).toLocaleString()}\nSubject: ${thread.subject}\n\n${last.bodyText || ''}`
         : '';
@@ -2719,6 +2841,8 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         editingInbox,
         setEditingInbox,
         updateThread,
+        moveThreadToProject,
+        moveThreadsToProject,
         reviewThreadSpam,
         addInbox,
         updateInbox,
@@ -2734,6 +2858,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         canSendAsInbox,
         refreshGmailSendAs,
         requestReply,
+        replyRequest,
         replyFocusToken,
         replyTargetMessage,
         forwardPrefill,
