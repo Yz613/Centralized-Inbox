@@ -15,8 +15,10 @@ export function getImageMimeType(attachment: Attachment): string | null {
 }
 
 export function attachmentBlob(attachment: Attachment, contentBase64: string): Blob {
-  // Gmail uses URL-safe base64; imported and composed attachments use standard base64.
-  const binary = atob(contentBase64.replace(/-/g, '+').replace(/_/g, '/').replace(/\s/g, ''));
+  // Gmail uses unpadded URL-safe base64; imported and composed attachments use standard base64.
+  const cleaned = contentBase64.replace(/-/g, '+').replace(/_/g, '/').replace(/\s/g, '');
+  const pad = cleaned.length % 4 === 0 ? '' : '='.repeat(4 - (cleaned.length % 4));
+  const binary = atob(cleaned + pad);
   const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
   return new Blob([bytes], { type: getImageMimeType(attachment) || attachment.type || 'application/octet-stream' });
 }

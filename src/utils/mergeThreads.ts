@@ -1,6 +1,7 @@
 import { Message, Thread } from '../types';
 import { formatAddressList } from './messageHeaders';
 import { mergeSpamState } from './spam';
+import { isThreadTrashed } from './trash';
 
 export type CrossInboxThread = Thread & { memberIds: string[] };
 
@@ -169,7 +170,8 @@ function messageFingerprint(m: Message): string {
   if (msgId) return msgId;
   const from = (m.from?.address || '').toLowerCase().trim();
   const body = (m.bodyText || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-  const time = m.timestamp ? new Date(m.timestamp).toISOString().slice(0, 16) : '';
+  const parsedTime = m.timestamp ? Date.parse(m.timestamp) : NaN;
+  const time = Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString().slice(0, 16) : '';
   if (from && body && time) {
     return `fp:${from}:${time}:${body}`;
   }
@@ -249,22 +251,37 @@ export function collapseCrossInboxDuplicates(threads: Thread[]): CrossInboxThrea
       spamStatus: primary.spamStatus,
       spamReason: primary.spamReason,
       spamReviewedAt: primary.spamReviewedAt,
+      tags: primary.tags,
     };
     for (const thread of group) {
       if (thread !== primary) spam = { ...spam, ...mergeSpamState(spam, thread) };
     }
+    const { tags: _spamTags, ...cleanSpam } = spam;
     const newest = messages[messages.length - 1];
+    const allTrashed = group.every((thread) => isThreadTrashed(thread));
+    const mergedTags = [...new Set(group.flatMap((thread) => thread.tags || []))]
+      .filter((tag) => allTrashed || String(tag).toUpperCase() !== 'TRASH');
+    const latestTimestamp = group.reduce((latest, thread) => {
+      const tMs = Date.parse(thread.lastMessageTimestamp);
+      const lMs = Date.parse(latest);
+      if (Number.isFinite(tMs) && Number.isFinite(lMs)) {
+        return tMs > lMs ? thread.lastMessageTimestamp : latest;
+      }
+      return thread.lastMessageTimestamp > latest ? thread.lastMessageTimestamp : latest;
+    }, primary.lastMessageTimestamp);
+    const bestDecision = primary.decision || group.find((thread) => thread.decision)?.decision;
     return {
       ...primary,
-      ...spam,
+      ...cleanSpam,
+      decision: bestDecision,
       participants: participants.length ? participants : primary.participants,
       messages,
-      tags: [...new Set(group.flatMap((thread) => thread.tags || []))],
+      tags: mergedTags,
       isRead: group.every((thread) => thread.isRead),
       isStarred: group.some((thread) => thread.isStarred),
       isArchived: group.every((thread) => thread.isArchived),
       snippet: newest?.bodyText?.replace(/\s+/g, ' ').trim().slice(0, 140) || primary.snippet,
-      lastMessageTimestamp: group.reduce((latest, thread) => thread.lastMessageTimestamp > latest ? thread.lastMessageTimestamp : latest, primary.lastMessageTimestamp),
+      lastMessageTimestamp: latestTimestamp,
       messageCount: messages.length,
       memberIds: group.map((thread) => thread.id),
     };
@@ -307,26 +324,42 @@ export function mergeThreadLists(existing: Thread[], incoming: Thread[]): Thread
       continue;
     }
 
-    const prevTs = new Date(prev.lastMessageTimestamp).getTime();
-    const nextTs = new Date(next.lastMessageTimestamp).getTime();
+    const prevTs = Date.parse(prev.lastMessageTimestamp) || 0;
+    const nextTs = Date.parse(next.lastMessageTimestamp) || 0;
     const newer = nextTs >= prevTs ? next : prev;
     const older = newer === next ? prev : next;
     const richerMessages = deduplicateMessages([...older.messages, ...newer.messages]);
     const newIncoming = next.messages.some(message => !message.isOutgoing && !prev.messages.some(old => areMessagesDuplicate(old, message)));
 
+    // Merge tags without resurrecting TRASH or conflicting STREAM_* overrides when the newer copy updated them
+    const STREAM_TAGS = new Set(['STREAM_PRIMARY', 'STREAM_FEED', 'STREAM_PAPER_TRAIL']);
+    const newerHasStream = (newer.tags || []).some((tag) => STREAM_TAGS.has(tag));
+    const newerTrashed = isThreadTrashed(newer);
+    const mergedTags = Array.from(
+      new Set([
+        ...(older.tags || []).filter((tag) => {
+          if (newerHasStream && STREAM_TAGS.has(tag)) return false;
+          if (!newerTrashed && String(tag).toUpperCase() === 'TRASH') return false;
+          return true;
+        }),
+        ...(newer.tags || []),
+      ])
+    ).filter((tag) => !(newIncoming && nextTs >= prevTs && String(tag).toUpperCase() === 'TRASH'));
+
     map.set(next.id, {
       ...newer,
       ...mergeSpamState(prev, next),
+      decision: newer.decision || older.decision,
       messages: richerMessages,
       messageCount: richerMessages.length,
       isStarred: prev.isStarred || next.isStarred,
       isArchived: newIncoming && nextTs >= prevTs ? false : newer.isArchived,
-      tags: Array.from(new Set([...(prev.tags || []), ...(next.tags || [])])),
+      tags: mergedTags,
     });
   }
 
   return Array.from(map.values()).sort(
-    (a, b) => new Date(b.lastMessageTimestamp).getTime() - new Date(a.lastMessageTimestamp).getTime()
+    (a, b) => (Date.parse(b.lastMessageTimestamp) || 0) - (Date.parse(a.lastMessageTimestamp) || 0)
   );
 }
 
@@ -340,5 +373,10 @@ export function replaceThreadsById(existing: Thread[], changed: Thread[]): Threa
     byId.delete(thread.id);
     return next;
   });
-  return [...byId.values(), ...replaced];
+  const combined = [...byId.values(), ...replaced];
+  const hasTimestamps = combined.some((thread) => Number.isFinite(Date.parse(thread.lastMessageTimestamp)));
+  if (!hasTimestamps) return combined;
+  return combined.sort(
+    (a, b) => (Date.parse(b.lastMessageTimestamp) || 0) - (Date.parse(a.lastMessageTimestamp) || 0)
+  );
 }

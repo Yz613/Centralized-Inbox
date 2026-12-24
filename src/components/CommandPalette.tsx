@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useInbox } from '../context/InboxContext';
-import { Command, Mail, Search, Star, Archive, RotateCw, Plus, Folder, FolderInput, Inbox, Bell, Clock, CornerUpLeft, Forward, Filter, Layers, Keyboard, Send } from 'lucide-react';
+import { Command, Mail, Search, Star, Archive, RotateCw, RotateCcw, Plus, Folder, FolderInput, Inbox, Clock, CornerUpLeft, Forward, Filter, Layers, Keyboard, Send, Trash2, ShieldAlert } from 'lucide-react';
+import { isThreadTrashed } from '../utils/trash';
+import { getSpamStatus } from '../utils/spam';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -20,30 +22,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const {
     projects,
     inboxes,
-    threads,
+    unifiedThreads,
     setSelectedProjectId,
     selectMailbox,
     setSelectedThreadId,
-    setSearchQuery,
     syncAllInboxes,
     toggleStar,
     toggleArchive,
+    deleteThread,
+    restoreThread,
     moveThreadToProject,
     selectedThreadId,
     activeThread,
     setViewFilter,
+    setActiveStream,
     requestReply,
     startForward,
     snoozeThread,
-    enableNotifications,
-    notificationsEnabled,
   } = useInbox();
 
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
 
   useEffect(() => {
     if (!isOpen) {
       setQuery('');
+      setActiveIndex(0);
       return;
     }
     const onKey = (e: KeyboardEvent) => {
@@ -55,6 +59,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const actions = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const currentInTrash = isThreadTrashed(activeThread);
     const staticActions: {
       id: string;
       label: string;
@@ -63,12 +68,35 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       run: () => void;
     }[] = [
       {
+        id: 'inbox-view',
+        label: 'Go to Inbox',
+        icon: Inbox,
+        run: () => {
+          setSelectedProjectId('all');
+          setViewFilter('all');
+          setActiveStream('primary');
+          onClose();
+        },
+      },
+      {
+        id: 'unread-view',
+        label: 'View unread mail',
+        icon: Mail,
+        run: () => {
+          setSelectedProjectId('all');
+          setViewFilter('unread');
+          setActiveStream('all');
+          onClose();
+        },
+      },
+      {
         id: 'all-mail',
         label: 'View all mail',
         icon: Layers,
         run: () => {
           setSelectedProjectId('all');
-          setViewFilter('all');
+          setViewFilter('all_mail');
+          setActiveStream('all');
           onClose();
         },
       },
@@ -79,6 +107,29 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => {
           setSelectedProjectId('all');
           setViewFilter('sent');
+          setActiveStream('all');
+          onClose();
+        },
+      },
+      {
+        id: 'trash-mail',
+        label: 'View Trash',
+        icon: Trash2,
+        run: () => {
+          setSelectedProjectId('all');
+          setViewFilter('trash');
+          setActiveStream('all');
+          onClose();
+        },
+      },
+      {
+        id: 'spam-mail',
+        label: 'View Spam',
+        icon: ShieldAlert,
+        run: () => {
+          setSelectedProjectId('all');
+          setViewFilter('spam');
+          setActiveStream('all');
           onClose();
         },
       },
@@ -95,7 +146,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'sync',
         label: 'Sync all inboxes',
-        hint: 'R',
         icon: RotateCw,
         run: () => {
           syncAllInboxes();
@@ -104,67 +154,107 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
       {
         id: 'connect',
-        label: 'Connect Gmail (free send)',
+        label: 'Manage accounts / Connect mailbox',
         icon: Mail,
         run: () => {
           onOpenAccountManager();
           onClose();
         },
       },
-      {
-        id: 'star',
-        label: 'Star current thread',
-        icon: Star,
-        run: () => {
-          if (selectedThreadId) toggleStar(selectedThreadId);
-          onClose();
-        },
-      },
-      {
-        id: 'archive',
-        label: 'Archive current thread',
-        hint: 'E',
-        icon: Archive,
-        run: () => {
-          if (selectedThreadId) toggleArchive(selectedThreadId);
-          onClose();
-        },
-      },
-      {
-        id: 'reply',
-        label: 'Reply to current thread',
-        hint: 'R',
-        icon: CornerUpLeft,
-        run: () => {
-          requestReply();
-          onClose();
-        },
-      },
-      {
-        id: 'forward',
-        label: 'Forward current thread',
-        hint: 'F',
-        icon: Forward,
-        run: () => {
-          if (selectedThreadId) startForward(selectedThreadId);
-          onClose();
-        },
-      },
-      {
-        id: 'snooze',
-        label: 'Snooze current thread 1 hour',
-        icon: Clock,
-        run: () => {
-          if (selectedThreadId) snoozeThread(selectedThreadId, 60 * 60 * 1000);
-          onClose();
-        },
-      },
+      ...(selectedThreadId
+        ? [
+            {
+              id: 'star',
+              label: activeThread?.isStarred ? 'Unstar current thread' : 'Star current thread',
+              hint: 'S',
+              icon: Star,
+              run: () => {
+                toggleStar(selectedThreadId);
+                onClose();
+              },
+            },
+            ...(currentInTrash
+              ? [
+                  {
+                    id: 'restore',
+                    label: 'Restore current thread to Inbox',
+                    icon: RotateCcw,
+                    run: () => {
+                      restoreThread(selectedThreadId);
+                      onClose();
+                    },
+                  },
+                  {
+                    id: 'delete-forever',
+                    label: 'Delete current thread forever',
+                    hint: '#',
+                    icon: Trash2,
+                    run: () => {
+                      deleteThread(selectedThreadId);
+                      onClose();
+                    },
+                  },
+                ]
+              : [
+                  {
+                    id: 'archive',
+                    label: 'Archive current thread',
+                    hint: 'E',
+                    icon: Archive,
+                    run: () => {
+                      toggleArchive(selectedThreadId);
+                      onClose();
+                    },
+                  },
+                  {
+                    id: 'trash',
+                    label: 'Move current thread to Trash',
+                    hint: '#',
+                    icon: Trash2,
+                    run: () => {
+                      deleteThread(selectedThreadId);
+                      onClose();
+                    },
+                  },
+                ]),
+            {
+              id: 'reply',
+              label: 'Reply to current thread',
+              hint: 'R',
+              icon: CornerUpLeft,
+              run: () => {
+                requestReply();
+                onClose();
+              },
+            },
+            {
+              id: 'forward',
+              label: 'Forward current thread',
+              hint: 'F',
+              icon: Forward,
+              run: () => {
+                startForward(selectedThreadId);
+                onClose();
+              },
+            },
+            {
+              id: 'snooze',
+              label: 'Snooze current thread 1 hour',
+              icon: Clock,
+              run: () => {
+                snoozeThread(selectedThreadId, 60 * 60 * 1000);
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: 'needs',
-        label: 'Filter: Needs you',
+        label: 'Filter: Needs Reply',
         icon: Filter,
         run: () => {
           setViewFilter('needs_reply');
+          setActiveStream('all');
           onClose();
         },
       },
@@ -174,6 +264,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: Filter,
         run: () => {
           setViewFilter('waiting');
+          setActiveStream('all');
           onClose();
         },
       },
@@ -225,13 +316,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     }));
 
-    const threadActions: typeof staticActions = threads.slice(0, 40).map((t) => ({
+    const eligibleThreads = unifiedThreads.filter((t) =>
+      q ? true : !isThreadTrashed(t) && getSpamStatus(t) !== 'suspected'
+    );
+    const threadActions: typeof staticActions = eligibleThreads.slice(0, 40).map((t) => ({
       id: `th-${t.id}`,
       label: t.subject || '(No subject)',
       hint: t.participants[0]?.name,
       icon: Inbox,
       run: () => {
         setSelectedProjectId(t.projectId);
+        if (isThreadTrashed(t)) setViewFilter('trash');
+        else if (getSpamStatus(t) === 'suspected') setViewFilter('spam');
         setSelectedThreadId(t.id);
         onClose();
       },
@@ -245,26 +341,34 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     query,
     projects,
     inboxes,
-    threads,
+    unifiedThreads,
     selectedThreadId,
     activeThread,
     onClose,
     onOpenAccountManager,
     onOpenNewMessage,
+    onOpenShortcuts,
     setSelectedProjectId,
     selectMailbox,
     setSelectedThreadId,
     syncAllInboxes,
     toggleArchive,
     toggleStar,
+    deleteThread,
+    restoreThread,
     moveThreadToProject,
     requestReply,
     startForward,
     snoozeThread,
     setViewFilter,
-    enableNotifications,
-    notificationsEnabled,
+    setActiveStream,
   ]);
+
+  const visibleActions = actions.slice(0, 18);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
 
   if (!isOpen) return null;
 
@@ -279,9 +383,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             autoFocus
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSearchQuery(e.target.value);
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveIndex((idx) => (visibleActions.length ? (idx + 1) % visibleActions.length : 0));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveIndex((idx) =>
+                  visibleActions.length ? (idx - 1 + visibleActions.length) % visibleActions.length : 0
+                );
+              } else if (e.key === 'Enter' && visibleActions[activeIndex]) {
+                e.preventDefault();
+                visibleActions[activeIndex].run();
+              }
             }}
             placeholder="Jump to mail, project, or action…"
             className="flex-1 bg-transparent text-sm text-[#1f1f1f] font-medium placeholder:text-slate-500 focus:outline-none"
@@ -291,19 +406,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           </span>
         </div>
         <div className="max-h-80 overflow-y-auto p-1.5">
-          {actions.length === 0 ? (
+          {visibleActions.length === 0 ? (
             <p className="text-xs text-slate-600 font-medium p-3">No matches.</p>
           ) : (
-            actions.slice(0, 18).map((action) => {
+            visibleActions.map((action, idx) => {
               const Icon = action.icon;
+              const isHighlighted = idx === activeIndex;
               return (
                 <button
                   key={action.id}
                   type="button"
+                  onMouseEnter={() => setActiveIndex(idx)}
                   onClick={action.run}
-                  className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs hover:bg-slate-100 text-[#1f1f1f] font-semibold cursor-pointer"
+                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs font-semibold cursor-pointer transition ${
+                    isHighlighted ? 'bg-blue-50 text-blue-950' : 'hover:bg-slate-100 text-[#1f1f1f]'
+                  }`}
                 >
-                  <Icon className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                  <Icon className={`w-3.5 h-3.5 shrink-0 ${isHighlighted ? 'text-blue-700' : 'text-slate-600'}`} />
                   <span className="flex-1 truncate">{action.label}</span>
                   {action.hint && <span className="text-xs text-[#3c4043] font-medium truncate max-w-[140px]">{action.hint}</span>}
                 </button>

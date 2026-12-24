@@ -1,4 +1,14 @@
 import { Thread, InboxAccount } from '../types';
+import { getSpamStatus } from './spam';
+import { isThreadTrashed } from './trash';
+
+function isNewerTimestamp(candidate?: string, current?: string): boolean {
+  const cMs = candidate ? Date.parse(candidate) : NaN;
+  const curMs = current ? Date.parse(current) : NaN;
+  if (!Number.isFinite(cMs)) return false;
+  if (!Number.isFinite(curMs)) return true;
+  return cMs > curMs;
+}
 
 export interface Contact {
   address: string;          // Normalized lowercase email / phone
@@ -76,10 +86,11 @@ export function getAvatarColor(key: string): { bg: string; text: string } {
  */
 export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = []): Contact[] {
   const map = new Map<string, Contact>();
-  const ownEmailSet = new Set(inboxes.map((i) => (i?.email || '').toLowerCase()).filter(Boolean));
+  const ownEmailSet = new Set(inboxes.map((i) => (i?.email || '').trim().toLowerCase()).filter(Boolean));
 
-  // Process all threads
+  // Process all threads (skip trashed and suspected spam so scammers/deleted mail don't pollute autocomplete)
   for (const thread of threads) {
+    if (isThreadTrashed(thread) || getSpamStatus(thread) === 'suspected') continue;
     const threadTimestamp = thread.lastMessageTimestamp || new Date().toISOString();
 
     // 1. Process thread-level participants
@@ -109,7 +120,7 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
             existing.name = p.name.trim();
             existing.avatar = p.avatar || getInitials(existing.name, existing.address);
           }
-          if (new Date(threadTimestamp).getTime() > new Date(existing.lastInteractedAt).getTime()) {
+          if (isNewerTimestamp(threadTimestamp, existing.lastInteractedAt)) {
             existing.lastInteractedAt = threadTimestamp;
             existing.recentSubject = thread.subject;
           }
@@ -155,7 +166,7 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
                 contact.name = msg.from.name.trim();
                 contact.avatar = msg.from.avatar || getInitials(contact.name, contact.address);
               }
-              if (new Date(msgTimestamp).getTime() > new Date(contact.lastInteractedAt).getTime()) {
+              if (isNewerTimestamp(msgTimestamp, contact.lastInteractedAt)) {
                 contact.lastInteractedAt = msgTimestamp;
                 contact.recentSubject = msg.subject || thread.subject;
               }
@@ -167,7 +178,7 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
           }
         }
 
-        // Outbound message: msg.to are recipients
+        // Recipients (only count outgoingCount when message was actually sent by user)
         if (Array.isArray(msg.to)) {
           for (const recipient of msg.to) {
             if (!recipient.address) continue;
@@ -182,7 +193,7 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
                 name: recipient.name?.trim() || norm.split('@')[0],
                 avatar: getInitials(recipient.name, recipient.address),
                 incomingCount: 0,
-                outgoingCount: 1,
+                outgoingCount: msg.isOutgoing ? 1 : 0,
                 lastInteractedAt: msgTimestamp,
                 projectIds: msg.projectId ? [msg.projectId] : thread.projectId ? [thread.projectId] : [],
                 inboxIds: msg.inboxId ? [msg.inboxId] : thread.inboxId ? [thread.inboxId] : [],
@@ -191,12 +202,12 @@ export function extractContacts(threads: Thread[], inboxes: InboxAccount[] = [])
               };
               map.set(norm, contact);
             } else {
-              contact.outgoingCount += 1;
+              if (msg.isOutgoing) contact.outgoingCount += 1;
               if (recipient.name && (!contact.name || contact.name === norm.split('@')[0])) {
                 contact.name = recipient.name.trim();
                 contact.avatar = getInitials(contact.name, contact.address);
               }
-              if (new Date(msgTimestamp).getTime() > new Date(contact.lastInteractedAt).getTime()) {
+              if (isNewerTimestamp(msgTimestamp, contact.lastInteractedAt)) {
                 contact.lastInteractedAt = msgTimestamp;
                 contact.recentSubject = msg.subject || thread.subject;
               }
@@ -302,7 +313,7 @@ export function searchContacts(
         // Inbound senders come first within the same project tier
         if (a.isSender !== b.isSender) return a.isSender ? -1 : 1;
         // Most recent first
-        return new Date(b.lastInteractedAt).getTime() - new Date(a.lastInteractedAt).getTime();
+        return (Date.parse(b.lastInteractedAt) || 0) - (Date.parse(a.lastInteractedAt) || 0);
       })
       .slice(0, limit);
   }
@@ -361,7 +372,8 @@ export function searchContacts(
       matchScore += Math.min(30, (contact.incomingCount * 5) + (contact.outgoingCount * 2));
 
       // Bonus: Recency (+ up to 30 pts for emails in the past month)
-      const daysAgo = (Date.now() - new Date(contact.lastInteractedAt).getTime()) / (1000 * 60 * 60 * 24);
+      const interactedMs = Date.parse(contact.lastInteractedAt);
+      const daysAgo = Number.isFinite(interactedMs) ? (Date.now() - interactedMs) / (1000 * 60 * 60 * 24) : Infinity;
       if (daysAgo <= 1) matchScore += 30;
       else if (daysAgo <= 7) matchScore += 20;
       else if (daysAgo <= 30) matchScore += 10;
@@ -391,7 +403,9 @@ export function saveContactsToStorage(contacts: Contact[]): void {
 export function loadContactsFromStorage(): Contact[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_CONTACTS);
-    return raw ? JSON.parse(raw) : [];
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }

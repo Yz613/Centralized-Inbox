@@ -297,14 +297,16 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
     setTestingInboxId(inbox.id);
     try {
       const pwd = inbox.appPassword || inbox.zohoAppPassword;
-      if (pwd) {
-        const isZoho = inbox.channel === 'zoho' || inbox.email.includes('@zoho');
-        const defaultImap = isZoho ? 'imap.zoho.com' : 'imap.gmail.com';
-        const defaultSmtp = isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com';
+      if (pwd || inbox.hasAppPassword) {
+        const isZoho = inbox.channel === 'zoho' || inbox.email.toLowerCase().includes('@zoho');
+        const regionObj = ZOHO_REGIONS.find((r) => r.id === inbox.zohoRegion) || ZOHO_REGIONS[0];
+        const defaultImap = isZoho ? regionObj.imap : 'imap.gmail.com';
+        const defaultSmtp = isZoho ? regionObj.smtp : 'smtp.gmail.com';
 
         const res = await verifyLiveMailConnection({
           email: inbox.email,
-          appPassword: pwd,
+          inboxId: inbox.id,
+          appPassword: pwd || '',
           imapHost: inbox.imapHost || defaultImap,
           imapPort: inbox.imapPort || 993,
           smtpHost: inbox.smtpHost || defaultSmtp,
@@ -396,12 +398,13 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
         finalInboxId = createdInbox.id;
       }
 
-      // Parse archive
+      // Parse archive (passing ownEmails so sent messages are auto-detected alongside X-Gmail-Labels)
       const parseRes = await parseEmailArchive(importFile, {
         projectId: finalProjId,
         inboxId: finalInboxId,
         channel: importChannel,
         inboxRole: importRole,
+        ownEmails: inboxes.map((i) => i.email).filter(Boolean),
         onProgress: (p) => setImportProgress(p),
       });
 
@@ -413,7 +416,7 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
         total: parseRes.threads.length,
       });
 
-      await importBatchThreads(parseRes.threads, (saved, total) => {
+      const batchRes = await importBatchThreads(parseRes.threads, (saved, total) => {
         setImportProgress({
           phase: 'uploading',
           message: `Saving to database (${saved}/${total} threads)...`,
@@ -421,6 +424,9 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
           total,
         });
       });
+      if (!batchRes.success) {
+        throw new Error(batchRes.error || 'Failed to persist imported archive to database.');
+      }
 
       setImportResult({
         threadCount: parseRes.threads.length,

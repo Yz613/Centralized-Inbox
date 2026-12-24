@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, Clock, Send } from 'lucide-react';
 import { formatScheduleLabel, schedulePresets } from '../utils/scheduledMail';
 
@@ -23,8 +23,16 @@ export function ScheduleSendButton({
   const [open, setOpen] = useState(false);
   const [custom, setCustom] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
+  const customInputId = useId();
   const presets = schedulePresets(new Date());
   const earliest = new Date(Date.now() + 2 * 60 * 1000);
+
+  const submitCustom = () => {
+    const when = new Date(custom);
+    if (!Number.isFinite(when.getTime())) return;
+    setOpen(false);
+    onSchedule(when);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -89,35 +97,33 @@ export function ScheduleSendButton({
               <span className="text-slate-500">{preset.detail}</span>
             </button>
           ))}
-          <form
-            className="border-t border-slate-100 p-3 space-y-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const when = new Date(custom);
-              if (!Number.isFinite(when.getTime())) return;
-              setOpen(false);
-              onSchedule(when);
-            }}
-          >
-            <label className="block text-[11px] font-bold text-slate-500" htmlFor="schedule-custom">
+          <div className="border-t border-slate-100 p-3 space-y-2" role="group" aria-label="Custom schedule time">
+            <label className="block text-[11px] font-bold text-slate-500" htmlFor={customInputId}>
               Pick date and time
             </label>
             <input
-              id="schedule-custom"
+              id={customInputId}
               type="datetime-local"
-              required
               min={localInputValue(earliest)}
               value={custom}
               onChange={(event) => setCustom(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  submitCustom();
+                }
+              }}
               className="w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
             />
             <button
-              type="submit"
-              className="w-full rounded-full bg-[#0b57d0] text-white text-xs font-semibold py-1.5 hover:bg-[#0842a0]"
+              type="button"
+              onClick={submitCustom}
+              className="w-full rounded-full bg-[#0b57d0] text-white text-xs font-semibold py-1.5 hover:bg-[#0842a0] cursor-pointer"
             >
               {Number.isFinite(new Date(custom).getTime()) ? `Schedule for ${formatScheduleLabel(new Date(custom))}` : 'Schedule'}
             </button>
-          </form>
+          </div>
         </div>
       )}
     </div>

@@ -36,12 +36,17 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
 
   const sections: ShortcutSection[] = [
     {
-      title: 'Navigation',
+      title: 'Navigation & Go-To Chords',
       items: [
-        { keys: ['j', '↓'], description: 'Next email in list' },
-        { keys: ['k', '↑'], description: 'Previous email in list' },
-        { keys: ['Enter', 'o'], description: 'Open selected email' },
-        { keys: ['Esc'], description: 'Back to inbox / Close modal' },
+        { keys: ['j', 'k'], description: 'Next / Previous conversation' },
+        { keys: ['Enter', 'o'], description: 'Open conversation' },
+        { keys: ['Esc'], description: 'Back to list / Clear selection' },
+        { keys: ['g → i'], description: 'Go to Inbox' },
+        { keys: ['g → u'], description: 'Go to Unread' },
+        { keys: ['g → s'], description: 'Go to Starred' },
+        { keys: ['g → t'], description: 'Go to Sent' },
+        { keys: ['g → a'], description: 'Go to All Mail' },
+        { keys: ['g → #'], description: 'Go to Trash' },
       ],
     },
     {
@@ -50,8 +55,9 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
         { keys: ['e'], description: 'Archive email' },
         { keys: ['s'], description: 'Star / Unstar' },
         { keys: ['u'], description: 'Mark as unread' },
-        { keys: ['h'], description: 'Snooze email' },
-        { keys: ['#'], description: 'Delete conversation' },
+        { keys: ['b', 'h'], description: 'Snooze until tonight' },
+        { keys: ['#'], description: 'Move to Trash / Delete forever' },
+        { keys: ['!'], description: 'Report spam / Not spam' },
         { keys: ['x'], description: 'Select / Deselect conversation' },
       ],
     },

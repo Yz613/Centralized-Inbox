@@ -1,5 +1,6 @@
 /** Split recipient fields without splitting commas inside quoted names or angle addresses. */
 export function recipientInputSegments(raw: string): string[] {
+  if (!raw) return [];
   const segments: string[] = [];
   let start = 0;
   let quoted = false;

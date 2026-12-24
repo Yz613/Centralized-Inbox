@@ -8,6 +8,8 @@ import { ThreadView } from './components/ThreadView';
 import { UndoToast } from './components/UndoToast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { snoozeTonightIso } from './utils/operatorPrefs';
+import { isThreadTrashed } from './utils/trash';
+import { getSpamStatus } from './utils/spam';
 
 const NewMessageModal = React.lazy(() => import('./components/NewMessageModal').then(m => ({ default: m.NewMessageModal })));
 const NewProjectModal = React.lazy(() => import('./components/NewProjectModal').then(m => ({ default: m.NewProjectModal })));
@@ -27,7 +29,9 @@ const MainLayout: React.FC = () => {
     archiveThreads,
     markThreadRead,
     markThreadsRead,
+    deleteThread,
     deleteThreads,
+    reviewThreadSpam,
     requestReply,
     startForward,
     forwardPrefill,
@@ -43,6 +47,10 @@ const MainLayout: React.FC = () => {
     filteredThreads,
     editingProject,
     editingInbox,
+    setSelectedProjectId,
+    setSelectedInboxId,
+    setViewFilter,
+    setActiveStream,
   } = useInbox();
 
   const [isNewMessageOpen, setIsNewMessageOpen] = useState(() => {
@@ -58,6 +66,7 @@ const MainLayout: React.FC = () => {
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
+  const chordPrefixRef = React.useRef<{ key: string; at: number } | null>(null);
 
   useEffect(() => {
     // Android WebView can resolve 100vh to zero even when innerHeight is valid.
@@ -164,7 +173,17 @@ const MainLayout: React.FC = () => {
         setIsCommandPaletteOpen((open) => !open);
         return;
       }
-      if (isCommandPaletteOpen || isShortcutsModalOpen) return;
+      const anyModalOpen = Boolean(
+        isCommandPaletteOpen ||
+        isShortcutsModalOpen ||
+        isNewMessageOpen ||
+        isNewProjectOpen ||
+        isAccountManagerOpen ||
+        isAiSummaryOpen ||
+        editingProject ||
+        editingInbox
+      );
+      if (anyModalOpen) return;
 
       // CRITICAL: NEVER intercept any keystrokes when a modifier key (Cmd/Meta, Ctrl, Alt) is held!
       // Browser shortcuts like Cmd+F / Ctrl+F (word search / find in page), Cmd+R / Ctrl+R (reload),
@@ -176,6 +195,72 @@ const MainLayout: React.FC = () => {
 
       const key = e.key.toLowerCase();
 
+      // Gmail 'g' chord navigation (e.g. g then i -> Inbox, g then s -> Starred, g then # -> Trash)
+      if (chordPrefixRef.current && chordPrefixRef.current.key === 'g' && Date.now() - chordPrefixRef.current.at < 1000) {
+        chordPrefixRef.current = null;
+        if (key === 'i') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setSelectedInboxId('all');
+          setViewFilter('all');
+          setActiveStream('primary');
+          setSelectedThreadId(null);
+          return;
+        }
+        if (key === 's') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setViewFilter('starred');
+          setActiveStream('all');
+          setSelectedThreadId(null);
+          return;
+        }
+        if (key === 't') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setViewFilter('sent');
+          setActiveStream('all');
+          setSelectedThreadId(null);
+          return;
+        }
+        if (key === 'u') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setViewFilter('unread');
+          setActiveStream('all');
+          setSelectedThreadId(null);
+          return;
+        }
+        if (key === 'a') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setViewFilter('all_mail');
+          setActiveStream('all');
+          setSelectedThreadId(null);
+          return;
+        }
+        if (e.key === '#') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setViewFilter('trash');
+          setActiveStream('all');
+          setSelectedThreadId(null);
+          return;
+        }
+        if (e.key === '!') {
+          e.preventDefault();
+          setSelectedProjectId('all');
+          setViewFilter('spam');
+          setActiveStream('all');
+          setSelectedThreadId(null);
+          return;
+        }
+      }
+      if (key === 'g' && !e.shiftKey) {
+        chordPrefixRef.current = { key: 'g', at: Date.now() };
+        return;
+      }
+
       // Help cheatsheet: ?
       if (e.key === '?' || (e.shiftKey && key === '/')) {
         e.preventDefault();
@@ -183,10 +268,13 @@ const MainLayout: React.FC = () => {
         return;
       }
 
-      // Quick Search Focus: /
+      // Quick Search Focus: / (pick the currently visible search input, not the hidden mobile one)
       if (key === '/' && !e.shiftKey) {
         e.preventDefault();
-        const searchInput = document.querySelector('input[placeholder*="Search"], input[placeholder*="search"]') as HTMLInputElement | null;
+        const inputs = Array.from(
+          document.querySelectorAll('input[placeholder*="Search"], input[placeholder*="search"]')
+        ) as HTMLInputElement[];
+        const searchInput = inputs.find((el) => el.offsetParent !== null) || inputs[0];
         if (searchInput) {
           searchInput.focus();
           searchInput.select();
@@ -222,7 +310,9 @@ const MainLayout: React.FC = () => {
       if (key === 's') {
         if (selectionMode && selectedThreadIds.length > 0) {
           e.preventDefault();
-          starThreads(selectedThreadIds, true);
+          const selected = filteredThreads.filter((t) => selectedThreadIds.includes(t.id));
+          const allStarred = selected.length > 0 && selected.every((t) => t.isStarred);
+          starThreads(selectedThreadIds, !allStarred);
           return;
         }
         if (selectedThreadId) {
@@ -231,7 +321,7 @@ const MainLayout: React.FC = () => {
           return;
         }
       }
-      if (key === 'h' && selectedThreadId) {
+      if ((key === 'h' || key === 'b') && selectedThreadId) {
         e.preventDefault();
         snoozeThreadUntil(selectedThreadId, snoozeTonightIso());
         return;
@@ -242,7 +332,7 @@ const MainLayout: React.FC = () => {
           archiveThreads(selectedThreadIds);
           return;
         }
-        if (selectedThreadId) {
+        if (selectedThreadId && !isThreadTrashed(activeThread)) {
           e.preventDefault();
           toggleArchive(selectedThreadId);
           return;
@@ -261,9 +351,22 @@ const MainLayout: React.FC = () => {
           return;
         }
       }
-      if (key === '#' && selectionMode && selectedThreadIds.length > 0) {
+      if (key === '#') {
+        if (selectionMode && selectedThreadIds.length > 0) {
+          e.preventDefault();
+          deleteThreads(selectedThreadIds);
+          return;
+        }
+        if (selectedThreadId) {
+          e.preventDefault();
+          deleteThread(selectedThreadId);
+          return;
+        }
+      }
+      if (e.key === '!' && selectedThreadId && activeThread) {
         e.preventDefault();
-        deleteThreads(selectedThreadIds);
+        const isSpam = getSpamStatus(activeThread) === 'suspected';
+        void reviewThreadSpam(selectedThreadId, isSpam ? 'not_spam' : 'suspected').catch(() => {});
         return;
       }
       if (key === 'r' && selectedThreadId) {
@@ -289,6 +392,11 @@ const MainLayout: React.FC = () => {
     isCommandPaletteOpen,
     isShortcutsModalOpen,
     isNewMessageOpen,
+    isNewProjectOpen,
+    isAccountManagerOpen,
+    isAiSummaryOpen,
+    editingProject,
+    editingInbox,
     selectedThreadId,
     activeThread,
     filteredThreads,
@@ -300,7 +408,9 @@ const MainLayout: React.FC = () => {
     archiveThreads,
     markThreadRead,
     markThreadsRead,
+    deleteThread,
     deleteThreads,
+    reviewThreadSpam,
     requestReply,
     startForward,
     setSelectedThreadId,
@@ -396,18 +506,6 @@ const MainLayout: React.FC = () => {
   const popoutThreadId = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('thread') : null;
   const isComposeAction = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('action') === 'compose';
 
-  if (isPopoutMode && (popoutThreadId || selectedThreadId)) {
-    return (
-      <div className="flex flex-col w-full h-screen overflow-hidden bg-white font-sans text-[#1f1f1f]">
-        <ThreadView
-          readingPaneMode="none"
-          onBackMobile={() => window.close()}
-        />
-        <UndoToast />
-      </div>
-    );
-  }
-
   if (isPopoutMode && isComposeAction) {
     return (
       <div className="flex flex-col w-full h-screen overflow-hidden bg-white font-sans text-[#1f1f1f]">
@@ -423,13 +521,28 @@ const MainLayout: React.FC = () => {
     );
   }
 
+  if (isPopoutMode && (popoutThreadId || selectedThreadId)) {
+    return (
+      <div className="flex flex-col w-full h-screen overflow-hidden bg-white font-sans text-[#1f1f1f]">
+        <ThreadView
+          readingPaneMode="none"
+          onBackMobile={() => window.close()}
+        />
+        <UndoToast />
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col w-full max-w-full overflow-hidden bg-[#f6f8fc] font-sans text-[#1f1f1f] safe-area-pt safe-area-pb" style={{ height: viewportHeight > 0 ? `${viewportHeight}px` : '100vh', minHeight: '100vh' }}>
+    <div
+      className="flex flex-col w-full max-w-full overflow-hidden bg-[#f6f8fc] font-sans text-[#1f1f1f] safe-area-pt safe-area-pb"
+      style={viewportHeight > 0 ? { height: `${viewportHeight}px` } : { height: '100vh', minHeight: '100vh' }}
+    >
       {/* 1. Authentic Full-Width Gmail Header (Hidden on mobile when thread is selected so message goes straight to the top) */}
       <div className={selectedThreadId ? 'hidden md:block' : 'block'}>
         <GmailTopBar
           onToggleSidebar={() => {
-            if (!isDesktop) {
+            if (typeof window !== 'undefined' && window.innerWidth < 768) {
               setIsMobileSidebarOpen(true);
             } else {
               setIsSidebarCollapsed(!isSidebarCollapsed);
@@ -536,11 +649,13 @@ const MainLayout: React.FC = () => {
                 </div>
               ) : (
                 <div className="flex flex-col h-full w-full bg-white overflow-hidden animate-in fade-in duration-75">
-                  <ThreadView
-                    onBackMobile={() => setSelectedThreadId(null)}
-                    readingPaneMode={readingPaneMode}
-                    onToggleReadingPaneMode={() => setReadingPaneMode('split')}
-                  />
+                  <ErrorBoundary fallbackTitle="Unable to display this conversation" onReset={() => setSelectedThreadId(null)}>
+                    <ThreadView
+                      onBackMobile={() => setSelectedThreadId(null)}
+                      readingPaneMode={readingPaneMode}
+                      onToggleReadingPaneMode={() => setReadingPaneMode('split')}
+                    />
+                  </ErrorBoundary>
                 </div>
               )
             ) : (
@@ -588,11 +703,13 @@ const MainLayout: React.FC = () => {
                     selectedThreadId ? 'flex' : 'hidden lg:flex'
                   }`}
                 >
-                  <ThreadView
-                    onBackMobile={() => setSelectedThreadId(null)}
-                    readingPaneMode={readingPaneMode}
-                    onToggleReadingPaneMode={() => setReadingPaneMode('none')}
-                  />
+                  <ErrorBoundary fallbackTitle="Unable to display this conversation" onReset={() => setSelectedThreadId(null)}>
+                    <ThreadView
+                      onBackMobile={() => setSelectedThreadId(null)}
+                      readingPaneMode={readingPaneMode}
+                      onToggleReadingPaneMode={() => setReadingPaneMode('none')}
+                    />
+                  </ErrorBoundary>
                 </div>
               </>
             )}

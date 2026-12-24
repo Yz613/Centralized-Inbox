@@ -7,11 +7,30 @@ export interface RecipientChip {
   address: string;
 }
 
-/** Returns targetMessage only when it actually belongs to thread; otherwise falls back to thread's own message. */
-function resolveTargetMessage(thread: Thread, targetMessage?: Message): Message | undefined {
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'zoho.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'yahoo.com',
+  'icloud.com',
+  'me.com',
+  'aol.com',
+  'proton.me',
+  'protonmail.com',
+]);
+
+/** Returns targetMessage only when it actually belongs to thread (or one of its cross-inbox member threads); otherwise falls back to thread's own message. */
+function resolveTargetMessage(thread: Thread & { memberIds?: string[] }, targetMessage?: Message): Message | undefined {
   const threadMessages = thread.messages || [];
   if (targetMessage) {
-    const matchesThreadId = !targetMessage.threadId || targetMessage.threadId === thread.id;
+    const memberIds = Array.isArray(thread.memberIds) ? thread.memberIds : [];
+    const matchesThreadId =
+      !targetMessage.threadId ||
+      targetMessage.threadId === thread.id ||
+      memberIds.includes(targetMessage.threadId);
     const existsInThread =
       threadMessages.length === 0 ||
       !targetMessage.id ||
@@ -89,11 +108,11 @@ export function resolveReplyInbox(
       }
     }
 
-    // C. Match candidate email sharing a domain of a pool inbox (unconfigured custom domain alias)
+    // C. Match candidate email sharing a custom domain of a pool inbox (never spoof public webmail domains like gmail.com)
     const knownDomains = new Set(
       pool
         .map((i) => (i?.email ? i.email.split('@')[1]?.toLowerCase() : undefined))
-        .filter((d): d is string => Boolean(d))
+        .filter((d): d is string => typeof d === 'string' && d.length > 0 && !PUBLIC_EMAIL_DOMAINS.has(d))
     );
     for (const email of candidateEmails) {
       const domain = email.split('@')[1]?.toLowerCase();
@@ -102,6 +121,7 @@ export function resolveReplyInbox(
           pool.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
           pool[0];
         return {
+          ...carrier,
           id: `sent-to-${email}`,
           name: email.split('@')[0],
           email,
@@ -288,7 +308,7 @@ export function singleReplyRecipients(thread: Thread, ownEmail?: string | string
     if (source.isOutgoing) {
       const toPeople = (source.to || []).map((t) => ({ name: t.name || t.address, address: t.address }));
       if (toPeople.length > 0) {
-        return uniqueRecipients(toPeople.slice(0, 1), ownEmail);
+        return uniqueRecipients(toPeople, ownEmail).slice(0, 1);
       }
     } else if (source.from?.address) {
       return uniqueRecipients([{ name: source.from.name || source.from.address, address: source.from.address }], ownEmail);
@@ -357,11 +377,11 @@ export function quotedReplyMessage(thread: Thread, targetMessage?: Message) {
 
 /** Add an address to a comma-separated field without duplicating To or Cc. */
 export function appendAddress(existing: string, address: string, already: string[] = []): string {
-  const lower = address.trim().toLowerCase();
-  if (!lower.includes('@')) return existing;
-  const taken = new Set(already.map((item) => parseAddress(item).address || item.toLowerCase()));
-  if (taken.has(lower)) return existing;
+  const normalized = parseAddress(address).address || address.trim().toLowerCase();
+  if (!normalized.includes('@')) return existing;
+  const taken = new Set(already.map((item) => parseAddress(item).address || item.trim().toLowerCase()));
+  if (taken.has(normalized)) return existing;
   const parts = splitRecipientAddresses(existing);
-  if (parts.some((part) => (parseAddress(part).address || part.toLowerCase()) === lower)) return existing;
+  if (parts.some((part) => (parseAddress(part).address || part.trim().toLowerCase()) === normalized)) return existing;
   return parts.length ? `${parts.join(', ')}, ${address.trim()}` : address.trim();
 }

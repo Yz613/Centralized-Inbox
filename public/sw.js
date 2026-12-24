@@ -1,8 +1,7 @@
 // ProjectInbox Progressive Web App Service Worker
-const CACHE_NAME = 'projectinbox-shell-v1';
+const CACHE_NAME = 'projectinbox-shell-v2';
 
 const STATIC_PRECACHE = [
-  '/',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icon-192.png',
@@ -46,9 +45,13 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response && response.status === 200) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
+          // Never cache redirected /login responses or non-root paths as the '/' shell
+          if (response && response.status === 200 && !response.redirected) {
+            const responsePath = new URL(response.url || request.url).pathname;
+            if (responsePath === '/') {
+              const copy = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put('/', copy));
+            }
           }
           return response;
         })
@@ -66,8 +69,8 @@ self.addEventListener('fetch', (event) => {
   // Static assets (hashed JS, CSS, fonts, icons): Cache-First
   const isStatic =
     url.pathname.startsWith('/assets/') ||
-    url.hostname.includes('fonts.googleapis.com') ||
-    url.hostname.includes('fonts.gstatic.com') ||
+    url.hostname === 'fonts.googleapis.com' ||
+    url.hostname === 'fonts.gstatic.com' ||
     STATIC_PRECACHE.includes(url.pathname);
 
   if (isStatic) {
@@ -99,6 +102,9 @@ self.addEventListener('push', (event) => {
   event.waitUntil(self.registration.showNotification(title, {
     body: data.body || '',
     tag: data.tag || data.threadId || 'mail',
+    icon: '/icon-192.png',
+    badge: '/icon-192.png',
+    renotify: true,
     data: { url: data.url || '/', threadId: data.threadId || '' },
   }));
 });
@@ -106,17 +112,25 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const payload = event.notification.data || {};
-  const target = new URL(payload.url || '/', self.location.origin).href;
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(payload.url || '/', self.location.origin);
+  } catch {
+    parsedTarget = new URL('/', self.location.origin);
+  }
+  const target = parsedTarget.origin === self.location.origin ? parsedTarget.href : new URL('/', self.location.origin).href;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const existing = windows.find((client) => new URL(client.url).origin === self.location.origin);
     if (existing) {
       await existing.focus();
-      if (typeof existing.navigate === 'function') {
-        await existing.navigate(target);
+      if (payload.threadId) {
+        existing.postMessage({ type: 'open-thread', threadId: payload.threadId });
         return;
       }
-      existing.postMessage({ type: 'open-thread', threadId: payload.threadId });
+      if (typeof existing.navigate === 'function') {
+        await existing.navigate(target);
+      }
       return;
     }
     await self.clients.openWindow(target);

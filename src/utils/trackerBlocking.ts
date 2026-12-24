@@ -59,10 +59,14 @@ function isTrackingPixel(imgTag: string): { isTracker: boolean; reason?: string 
     }
   }
 
-  // 2. Check width and height attributes (0 or 1 px)
-  const widthAttr = imgTag.match(/\bwidth\s*=\s*["']?([0-1])(?:px)?["']?/i);
-  const heightAttr = imgTag.match(/\bheight\s*=\s*["']?([0-1])(?:px)?["']?/i);
-  if (widthAttr || heightAttr) {
+  // 2. Check exact width and height attributes (0 or 1 px) — require full value termination so width="100" is never matched
+  const widthMatch = imgTag.match(/\bwidth\s*=\s*(?:"(\d+)(?:px)?"|'(\d+)(?:px)?'|(\d+)(?:px)?(?=[\s/>]))/i);
+  const heightMatch = imgTag.match(/\bheight\s*=\s*(?:"(\d+)(?:px)?"|'(\d+)(?:px)?'|(\d+)(?:px)?(?=[\s/>]))/i);
+  const widthVal = widthMatch ? Number(widthMatch[1] ?? widthMatch[2] ?? widthMatch[3]) : null;
+  const heightVal = heightMatch ? Number(heightMatch[1] ?? heightMatch[2] ?? heightMatch[3]) : null;
+  const isZero = widthVal === 0 || heightVal === 0;
+  const isTinyPair = widthVal !== null && heightVal !== null && widthVal <= 1 && heightVal <= 1;
+  if (isZero || isTinyPair) {
     return { isTracker: true, reason: '1x1 pixel dimensions' };
   }
 
@@ -71,11 +75,11 @@ function isTrackingPixel(imgTag: string): { isTracker: boolean; reason?: string 
   if (styleMatch) {
     const style = styleMatch[1].toLowerCase();
     const hasTinyDimension =
-      /(?:^|;)\s*(?:width|height|max-width|max-height)\s*:\s*(?:0|1)px/i.test(style);
+      /(?:^|;)\s*(?:width|height|max-width|max-height)\s*:\s*(?:0|1)(?:px)?(?:\s*!important)?\s*(?:;|$)/i.test(style);
     const isHidden =
-      /(?:^|;)\s*display\s*:\s*none/i.test(style) ||
-      /(?:^|;)\s*visibility\s*:\s*hidden/i.test(style) ||
-      /(?:^|;)\s*opacity\s*:\s*0(?:\.0+)?(?:;|$)/i.test(style);
+      /(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s*(?:;|$)/i.test(style) ||
+      /(?:^|;)\s*visibility\s*:\s*hidden(?:\s*!important)?\s*(?:;|$)/i.test(style) ||
+      /(?:^|;)\s*opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?\s*(?:;|$)/i.test(style);
 
     if (hasTinyDimension || isHidden) {
       return { isTracker: true, reason: 'Hidden via CSS styles' };
@@ -86,7 +90,123 @@ function isTrackingPixel(imgTag: string): { isTracker: boolean; reason?: string 
 }
 
 /**
- * Strips tracking pixels and spy elements from raw email HTML.
+ * Strips dangerous XSS vectors (scripts, iframes, objects, forms, event handlers,
+ * javascript:/vbscript:/data:text/html URIs, CSS expressions/injection) AND
+ * strips tracking pixels and spy elements from raw email HTML.
+ * Leaves clean, safe email markup untouched.
+ */
+function decodeHtmlEntitiesForUrlCheck(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]+);?/gi, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);?/g, (_m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n');
+}
+
+function stripDangerousEmailHtml(html: string): string {
+  let safe = html;
+
+  // 1. Iteratively strip dangerous elements so nested payloads like <scr<script>ipt> cannot reconstruct
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = safe;
+    safe = safe.replace(
+      /<(script|style|iframe|object|embed|applet|noscript|template|svg|math|title|textarea)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>/gi,
+      ''
+    );
+    safe = safe.replace(
+      /<\/?(?:script|style|iframe|object|embed|applet|form|input|button|select|textarea|base|meta|link|frame|frameset|svg|math|template|noscript)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi,
+      ''
+    );
+    if (safe === prev) break;
+  }
+
+  // 2. Sanitize attributes inside remaining opening tags (handling quoted '>' and '/' separators)
+  safe = safe.replace(
+    /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/]+(?:[^>"']|"[^"]*"|'[^']*')*)?)(\/?)>/g,
+    (full, tagName: string, rawAttrs: string, selfClose: string) => {
+      if (!rawAttrs) return full;
+      let attrs = rawAttrs;
+      let mutated = false;
+
+      // Strip inline event handlers (including slash- or quote-adjacent forms like <img/onerror=...>)
+      attrs = attrs.replace(
+        /(?:[\s/]+|(?<=["']))(?:on[a-z0-9_-]+|srcdoc|formaction)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi,
+        () => {
+          mutated = true;
+          return '';
+        }
+      );
+
+      // Neutralize dangerous URL protocols after decoding HTML entities (blocks &#106;avascript:, java&#x09;script:, etc.)
+      attrs = attrs.replace(
+        /((?:[\s/]+|(?<=["']))(?:href|src|xlink:href|action|background|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi,
+        (attrMatch, prefix: string, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+          const val = (dq ?? sq ?? uq ?? '').trim();
+          const decoded = decodeHtmlEntitiesForUrlCheck(val);
+          const normalized = decoded.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          const isSafeDataImage = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|ico);base64,/i.test(normalized);
+          const isDangerous =
+            normalized.startsWith('javascript:') ||
+            normalized.startsWith('vbscript:') ||
+            (normalized.startsWith('data:') && !isSafeDataImage);
+          if (isDangerous) {
+            mutated = true;
+            return `${prefix}"#"`;
+          }
+          return attrMatch;
+        }
+      );
+
+      // Strip CSS expression(), javascript:, vbscript:, fixed overlays, or dangerous url() in inline style (quoted or unquoted)
+      attrs = attrs.replace(
+        /((?:[\s/]+|(?<=["']))style\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi,
+        (styleMatch, prefix: string, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+          const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
+          const css = dq ?? sq ?? uq ?? '';
+          const decodedCss = decodeHtmlEntitiesForUrlCheck(css);
+          if (/(?:expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding|@import|position\s*:\s*fixed|url\s*\(\s*['"]?\s*(?:javascript:|vbscript:|data:(?!image\/)))/i.test(decodedCss)) {
+            mutated = true;
+            const cleanedCss = decodedCss
+              .replace(/expression\s*\([^)]*\)/gi, '')
+              .replace(/url\s*\(\s*['"]?\s*(?:javascript:|vbscript:|data:(?!image\/))[^)]*\)/gi, '')
+              .replace(/behavior\s*:[^;"]*;?/gi, '')
+              .replace(/-moz-binding\s*:[^;"]*;?/gi, '')
+              .replace(/@import[^;"]*;?/gi, '')
+              .replace(/position\s*:\s*fixed/gi, 'position:relative');
+            return `${prefix}${quote}${cleanedCss}${quote}`;
+          }
+          return styleMatch;
+        }
+      );
+
+      // Ensure external anchor tags open safely in a new tab with noopener noreferrer
+      if (tagName.toLowerCase() === 'a' && /\bhref\s*=/i.test(attrs)) {
+        if (!/\btarget\s*=/i.test(attrs)) {
+          attrs += ' target="_blank"';
+          mutated = true;
+        }
+        if (!/\brel\s*=/i.test(attrs)) {
+          attrs += ' rel="noopener noreferrer"';
+          mutated = true;
+        }
+      }
+
+      return mutated ? `<${tagName}${attrs}${selfClose}>` : full;
+    }
+  );
+
+  return safe;
+}
+
+/**
+ * Strips XSS vectors, tracking pixels, and spy elements from raw email HTML.
  */
 export function sanitizeEmailHtml(rawHtml: string): TrackerSanitizationResult {
   if (!rawHtml) {
@@ -96,10 +216,12 @@ export function sanitizeEmailHtml(rawHtml: string): TrackerSanitizationResult {
   let blockedCount = 0;
   const detectedTrackers: string[] = [];
 
+  const safeHtml = stripDangerousEmailHtml(rawHtml);
+
   // Regex matching <img> tags
   const imgRegex = /<img\b[^>]*>/gi;
 
-  const cleanHtml = rawHtml.replace(imgRegex, (imgTag) => {
+  const cleanHtml = safeHtml.replace(imgRegex, (imgTag) => {
     const check = isTrackingPixel(imgTag);
     if (check.isTracker) {
       blockedCount++;

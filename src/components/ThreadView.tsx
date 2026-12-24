@@ -9,12 +9,14 @@ import { SpamReview } from './SpamReview';
 import { LocalEmailAI } from './LocalEmailAI';
 import { ImageAttachmentViewer } from './ImageAttachmentViewer';
 import { getImageMimeType } from '../utils/attachments';
+import { isThreadTrashed } from '../utils/trash';
 import { loadAttachmentSource, downloadAttachmentSource } from '../services/attachmentSource';
 import {
   Star,
   Archive,
   Mail,
   Trash2,
+  RotateCcw,
   Paperclip,
   Download,
   ArrowLeft,
@@ -110,9 +112,10 @@ function formatGmailDate(isoStr: string, isExpanded = false) {
     else relative = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 
     const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const isToday = d.toDateString() === now.toDateString();
 
     if (isExpanded) {
-      if (diffDays === 0) {
+      if (isToday) {
         return `${timeStr} (${relative})`;
       }
       const fullDateStr = d.toLocaleDateString(undefined, {
@@ -124,7 +127,7 @@ function formatGmailDate(isoStr: string, isExpanded = false) {
     }
 
     // Collapsed message format: Mon, Oct 19, 4:39 PM (2 days ago)
-    if (diffDays === 0) {
+    if (isToday) {
       return `${timeStr} (${relative})`;
     }
     const weekdayDateStr = d.toLocaleDateString(undefined, {
@@ -159,9 +162,11 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
     toggleArchive,
     markThreadRead,
     deleteThread,
+    restoreThread,
     updateThread,
     moveThreadToProject,
     reviewThreadSpam,
+    triageThread,
     snoozeThread,
     snoozeThreadUntil,
     unsnoozeThread,
@@ -180,6 +185,11 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
   const allOwnEmails = useMemo(
     () => inboxes.map((i) => i.email).filter((e): e is string => Boolean(e)),
     [inboxes]
+  );
+
+  const ownEmailSet = useMemo(
+    () => new Set(allOwnEmails.map((e) => e.trim().toLowerCase())),
+    [allOwnEmails]
   );
 
   const currentThreadIdx = filteredThreads.findIndex((t) => t.id === activeThread?.id);
@@ -206,6 +216,8 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
   const [quotesOpenFor, setQuotesOpenFor] = useState<Set<string>>(new Set());
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [isTriaging, setIsTriaging] = useState(false);
+  const [triageError, setTriageError] = useState<string | null>(null);
   const [imagePreview, setImagePreview] = useState<{ threadId: string; attachments: Attachment[]; index: number } | null>(null);
   const [attachmentError, setAttachmentError] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -245,6 +257,17 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
 
   const rawMsgs = activeThread?.messages || [];
   const msgs = useMemo(() => deduplicateMessages(rawMsgs), [rawMsgs]);
+
+  // Memoize HTML sanitization per message so typing or toggling UI popovers doesn't re-sanitize every email
+  const sanitizedBodies = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof sanitizeEmailHtml>>();
+    for (const m of msgs) {
+      if (m.bodyHtml) {
+        map.set(m.id, sanitizeEmailHtml(m.bodyHtml));
+      }
+    }
+    return map;
+  }, [msgs]);
 
   const lastActiveThreadIdRef = useRef<string | null>(activeThread?.id || null);
 
@@ -444,17 +467,32 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
         </button>
 
         <div className="flex items-center gap-1 text-[#444746]">
-          <button
-            type="button"
-            onClick={() => {
-              toggleArchive(activeThread.id);
-              handleClose();
-            }}
-            className="p-2 hover:bg-slate-100 rounded-full transition cursor-pointer"
-            title="Archive"
-          >
-            <Archive className="w-5 h-5" />
-          </button>
+          {isThreadTrashed(activeThread) ? (
+            <button
+              type="button"
+              onClick={() => {
+                restoreThread(activeThread.id);
+                handleClose();
+              }}
+              className="px-2.5 py-1.5 hover:bg-blue-50 text-blue-700 rounded-full transition cursor-pointer flex items-center gap-1 text-xs font-semibold"
+              title="Restore to Inbox"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Restore</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                toggleArchive(activeThread.id);
+                handleClose();
+              }}
+              className="p-2 hover:bg-slate-100 rounded-full transition cursor-pointer"
+              title="Archive"
+            >
+              <Archive className="w-5 h-5" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -463,7 +501,7 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
               handleClose();
             }}
             className="p-2 hover:bg-red-50 hover:text-red-600 rounded-full transition cursor-pointer"
-            title="Delete"
+            title={isThreadTrashed(activeThread) ? 'Delete forever' : 'Move to Trash'}
           >
             <Trash2 className="w-5 h-5" />
           </button>
@@ -589,15 +627,17 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
 
           <div className="h-5 w-px bg-slate-200 mx-1" />
 
-          {/* Archive */}
-          <button
-            type="button"
-            onClick={() => toggleArchive(activeThread.id)}
-            className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center transition cursor-pointer text-[#444746] hover:text-[#202124]"
-            title={activeThread.isArchived ? 'Unarchive (e)' : 'Archive (e)'}
-          >
-            <Archive className="w-5 h-5" />
-          </button>
+          {/* Archive (hidden when conversation is already in Trash) */}
+          {!isThreadTrashed(activeThread) && (
+            <button
+              type="button"
+              onClick={() => toggleArchive(activeThread.id)}
+              className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center transition cursor-pointer text-[#444746] hover:text-[#202124]"
+              title={activeThread.isArchived ? 'Unarchive (e)' : 'Archive (e)'}
+            >
+              <Archive className="w-5 h-5" />
+            </button>
+          )}
 
           {/* Report Spam */}
           <button
@@ -612,12 +652,23 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
             <ShieldAlert className="w-5 h-5" />
           </button>
 
-          {/* Delete */}
+          {/* Restore or Delete */}
+          {isThreadTrashed(activeThread) && (
+            <button
+              type="button"
+              onClick={() => restoreThread(activeThread.id)}
+              className="px-3 h-9 rounded-full hover:bg-blue-50 flex items-center gap-1.5 transition cursor-pointer text-blue-700 hover:text-blue-900 text-xs font-semibold"
+              title="Restore to Inbox"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Restore</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => deleteThread(activeThread.id)}
             className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center transition cursor-pointer text-[#444746] hover:text-red-600"
-            title="Delete (#)"
+            title={isThreadTrashed(activeThread) ? 'Delete forever (#)' : 'Move to Trash (#)'}
           >
             <Trash2 className="w-5 h-5" />
           </button>
@@ -850,18 +901,40 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
             </div>
           )}
 
-          {/* Authentic Gmail "Inbox ✕" label chip */}
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[12px] font-medium bg-[#dddedf] text-[#444746] shrink-0">
-            <span>Inbox</span>
-            <button
-              type="button"
-              onClick={() => toggleArchive(activeThread.id)}
-              className="hover:text-black cursor-pointer"
-              title="Archive conversation"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          </span>
+          {/* Authentic Gmail folder status chip */}
+          {isThreadTrashed(activeThread) ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[12px] font-medium bg-red-50 text-red-700 border border-red-200 shrink-0">
+              <span>Trash</span>
+            </span>
+          ) : getSpamStatus(activeThread) === 'suspected' ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[12px] font-medium bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+              <span>Spam</span>
+            </span>
+          ) : activeThread.isArchived ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[12px] font-medium bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
+              <span>Archived</span>
+              <button
+                type="button"
+                onClick={() => toggleArchive(activeThread.id)}
+                className="hover:text-black cursor-pointer"
+                title="Move back to Inbox"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[12px] font-medium bg-[#dddedf] text-[#444746] shrink-0">
+              <span>Inbox</span>
+              <button
+                type="button"
+                onClick={() => toggleArchive(activeThread.id)}
+                className="hover:text-black cursor-pointer"
+                title="Archive conversation"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          )}
 
           {/* Project Label Chip (Click to move to another project) */}
           {projects.length > 0 && (
@@ -951,7 +1024,7 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
             type="button"
             onClick={() => {
               window.open(
-                `/?thread=${activeThread.id}&popout=true`,
+                `/?thread=${encodeURIComponent(activeThread.id)}&popout=true`,
                 '_blank',
                 'width=960,height=820,menubar=no,status=no,toolbar=no'
               );
@@ -965,6 +1038,32 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
         </div>
       </div>
 
+      {isThreadTrashed(activeThread) && (
+        <div className="mx-4 sm:mx-6 md:mx-8 mt-3 px-4 py-2.5 rounded-xl bg-slate-100 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+          <div className="flex items-center gap-2 font-medium">
+            <Trash2 className="w-4 h-4 text-slate-500 shrink-0" />
+            <span>This conversation is in Trash.</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => restoreThread(activeThread.id)}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold transition cursor-pointer flex items-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Restore to Inbox</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => deleteThread(activeThread.id)}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-red-50 text-red-600 border border-slate-200 hover:border-red-200 font-semibold transition cursor-pointer"
+            >
+              Delete forever
+            </button>
+          </div>
+        </div>
+      )}
+
       <SpamReview key={`spam-${activeThread.id}`} thread={activeThread} onReview={reviewThreadSpam} />
 
       {/* 3. The Seamless Gmail Message Stack (No random cards or heavy borders) */}
@@ -977,7 +1076,7 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
             const isExpanded = expandedMessageIds.has(message.id);
             const isDetailsOpen = detailsOpenFor.has(message.id);
             const isQuotesOpen = quotesOpenFor.has(message.id);
-            const sanitizedBody = message.bodyHtml ? sanitizeEmailHtml(message.bodyHtml) : null;
+            const sanitizedBody = message.bodyHtml ? sanitizedBodies.get(message.id) || null : null;
             const avatarColor = getAvatarColor(message.from?.address || message.from?.name || 'user');
             const initialLetter = (message.from?.name || message.from?.address || 'U').slice(0, 1).toUpperCase();
 
@@ -1022,8 +1121,9 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
             }
 
             const parsedBody = parseEmailBody(message.bodyText);
+            const firstToAddr = (message.to?.[0]?.address || '').trim().toLowerCase();
             const recipientName =
-              (message.to || []).length === 1 && targetInbox?.email && (message.to[0]?.address || '').toLowerCase() === (targetInbox.email || '').toLowerCase()
+              (message.to || []).length === 1 && firstToAddr && ownEmailSet.has(firstToAddr)
                 ? 'me'
                 : message.to?.[0]?.name || message.to?.[0]?.address || 'me';
             const ccLine = formatAddressList(message.cc);
@@ -1434,58 +1534,85 @@ export const ThreadView: React.FC<ThreadViewProps> = ({
 
             {/* Drawer Content */}
             <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              {/* Clef Triage Info */}
-              {activeThread.decision?.selectedChoices && (
-                <div className="p-3 bg-indigo-50/60 rounded-xl border border-indigo-200/80 text-xs space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-indigo-950">⚡ Clef Triage</span>
-                    <span className="px-2 py-0.5 rounded-full bg-white text-indigo-800 font-semibold capitalize border border-indigo-200">
-                      {activeThread.decision.selectedChoices.category}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 text-[11px]">
-                    <span className="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">
-                      Urgency: <strong>{activeThread.decision.selectedChoices.urgency}</strong>
-                    </span>
-                    {activeThread.decision.selectedChoices.needs_reply && (
-                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
-                        Needs reply
+              {/* Clef Triage Info + On-Demand Triage for Any Account */}
+              <div className="p-3 bg-indigo-50/60 rounded-xl border border-indigo-200/80 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-indigo-950">⚡ Clef AI Triage</span>
+                  <div className="flex items-center gap-1.5">
+                    {activeThread.decision?.selectedChoices && (
+                      <span className="px-2 py-0.5 rounded-full bg-white text-indigo-800 font-semibold capitalize border border-indigo-200">
+                        {activeThread.decision.selectedChoices.category}
                       </span>
                     )}
-                    {activeThread.decision.selectedChoices.contains_action_item && (
-                      <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-semibold">
-                        Action items
-                      </span>
-                    )}
+                    <button
+                      type="button"
+                      disabled={isTriaging}
+                      onClick={async () => {
+                        setIsTriaging(true);
+                        setTriageError(null);
+                        const res = await triageThread(activeThread.id, Boolean(activeThread.decision));
+                        if (!res.success) setTriageError(res.error || 'AI triage failed');
+                        setIsTriaging(false);
+                      }}
+                      className="px-2 py-0.5 rounded-full bg-white hover:bg-indigo-100 text-indigo-700 font-semibold border border-indigo-200 transition cursor-pointer disabled:opacity-50"
+                    >
+                      {isTriaging ? 'Analyzing…' : activeThread.decision ? 'Re-analyze' : 'Run Triage'}
+                    </button>
                   </div>
-                  {activeThread.decision.selectedChoices.project_route &&
-                    activeThread.decision.selectedChoices.project_route !== 'uncertain' &&
-                    activeThread.projectId !== activeThread.decision.selectedChoices.project_route && (
-                      <div className="pt-1 border-t border-indigo-100 flex items-center justify-between">
-                        <span className="text-[11px] text-slate-600">
-                          Route: <strong>{projects.find((p) => p.id === activeThread.decision?.selectedChoices.project_route)?.name || activeThread.decision.selectedChoices.project_route}</strong>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const route = activeThread.decision?.selectedChoices.project_route;
-                            if (route) void moveThreadToProject(activeThread.id, route);
-                          }}
-                          className="px-2 py-0.5 rounded bg-indigo-600 text-white font-medium hover:bg-indigo-700 cursor-pointer"
-                        >
-                          Move
-                        </button>
-                      </div>
-                    )}
                 </div>
-              )}
+                {triageError && (
+                  <p className="text-[11px] text-red-700 font-medium">{triageError}</p>
+                )}
+                {activeThread.decision?.selectedChoices ? (
+                  <>
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
+                      <span className="px-2 py-0.5 rounded bg-white text-slate-700 border border-slate-200">
+                        Urgency: <strong>{activeThread.decision.selectedChoices.urgency}</strong>
+                      </span>
+                      {activeThread.decision.selectedChoices.needs_reply && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                          Needs reply
+                        </span>
+                      )}
+                      {activeThread.decision.selectedChoices.contains_action_item && (
+                        <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-semibold">
+                          Action items
+                        </span>
+                      )}
+                    </div>
+                    {(() => {
+                      const route = activeThread.decision?.selectedChoices.project_route;
+                      const matchedProject = route ? projects.find((p) => p.id === route) : null;
+                      if (!matchedProject || activeThread.projectId === matchedProject.id) return null;
+                      return (
+                        <div className="pt-1 border-t border-indigo-100 flex items-center justify-between">
+                          <span className="text-[11px] text-slate-600">
+                            Suggested project: <strong>{matchedProject.name}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void moveThreadToProject(activeThread.id, matchedProject.id)}
+                            className="px-2 py-0.5 rounded bg-indigo-600 text-white font-medium hover:bg-indigo-700 cursor-pointer"
+                          >
+                            Move
+                          </button>
+                        </div>
+                      );
+                    })()}
+                  </>
+                ) : (
+                  <p className="text-[11px] text-slate-600">
+                    Run AI triage to score urgency, detect action items, and suggest the best project workspace for this conversation.
+                  </p>
+                )}
+              </div>
 
               {/* Local AI Conversation Tools */}
               <div>
                 <h4 className="text-xs font-bold text-[#5f6368] uppercase tracking-wider mb-2">
                   On-Device AI Actions
                 </h4>
-                <LocalEmailAI thread={activeThread} />
+                <LocalEmailAI key={activeThread.id} thread={activeThread} />
               </div>
             </div>
           </div>

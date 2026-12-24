@@ -16,14 +16,15 @@ export function assessSpam(input: {
 }): Pick<SpamState, 'spamStatus' | 'spamReason'> {
   let reason: string | undefined;
   if (input.labels?.includes('SPAM')) reason = 'Gmail placed a message in Spam.';
-  else if (input.specialUse?.toLowerCase() === '\\junk' || /(?:^|[/\\])(spam|junk|junk e-?mail)$/i.test(input.folder || '')) {
+  else if (input.specialUse?.toLowerCase() === '\\junk' || /(?:^|[/\\.])(spam|junk|junk e-?mail|bulk mail)$/i.test(input.folder || '')) {
     reason = 'Your mail provider placed a message in its Spam or Junk folder.';
   } else {
     const headers = input.headers || [];
     const flagged = headers.some(header => {
       const name = (header.name || header.key || '').toLowerCase();
-      return (name === 'x-spam-flag' && /^yes\b/i.test(header.value.trim())) ||
-        (name === 'x-spam-status' && /^yes\b/i.test(header.value.trim()));
+      const val = (header.value || '').trim();
+      return (name === 'x-spam-flag' && /^yes\b/i.test(val)) ||
+        (name === 'x-spam-status' && /^yes\b/i.test(val));
     });
     if (flagged) reason = 'A mail header flags this message as possible spam.';
     else if (/^\s*(\[spam\]|\*{3,}spam\*{3,})/i.test(input.subject || '')) reason = 'The subject includes a spam warning.';

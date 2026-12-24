@@ -89,21 +89,51 @@ const PAPER_TRAIL_SUBJECT_PATTERNS = [
  * - 'feed': Newsletters, digests, editorial content, and updates
  * - 'paper_trail': Receipts, invoices, security codes, automated alerts, and DMARC reports
  */
+const streamCache = new WeakMap<Thread, 'primary' | 'feed' | 'paper_trail'>();
+
 export function classifyThreadStream(thread: Thread): 'primary' | 'feed' | 'paper_trail' {
+  const cached = streamCache.get(thread);
+  if (cached) return cached;
+
+  const result = computeThreadStream(thread);
+  streamCache.set(thread, result);
+  return result;
+}
+
+function computeThreadStream(thread: Thread): 'primary' | 'feed' | 'paper_trail' {
   const tags = thread.tags || [];
 
-  // 1. Explicit User Tag Overrides
+  // 1. Explicit User Tag Overrides always win
   if (tags.includes('STREAM_PRIMARY')) return 'primary';
   if (tags.includes('STREAM_FEED')) return 'feed';
   if (tags.includes('STREAM_PAPER_TRAIL')) return 'paper_trail';
 
-  const senderAddresses = (thread.participants || [])
-    .map((p) => (p?.address || '').toLowerCase())
-    .filter(Boolean);
-  const subject = thread.subject || '';
-  const snippet = thread.snippet || '';
+  // 2. Active Clef AI Decision (in primary mode) takes precedence over brittle sender regexes
+  const decision = thread.decision;
+  if (decision?.mode === 'primary' && decision.selectedChoices) {
+    const c = decision.selectedChoices;
+    if (c.likely_newsletter || c.category === 'newsletter') return 'feed';
+    if (c.likely_automated_notification || c.category === 'automated' || (c.category === 'finance' && !c.needs_reply)) {
+      return 'paper_trail';
+    }
+    if (c.needs_reply || c.human_attention || ['customer', 'sales', 'support', 'personal', 'scheduling'].includes(c.category)) {
+      return 'primary';
+    }
+  }
 
-  // 2. The Feed Detection (Newsletters / Digests)
+  // 3. Extract actual sender addresses (never match user's own To: inbox addresses like billing@ or updates@)
+  const inboundSenders = (thread.messages || [])
+    .filter((m) => !m.isOutgoing && m.from?.address)
+    .map((m) => m.from.address.toLowerCase());
+  const senderAddresses =
+    inboundSenders.length > 0
+      ? inboundSenders
+      : (thread.participants || [])
+          .map((p) => (p?.address || '').toLowerCase())
+          .filter(Boolean);
+  const subject = thread.subject || '';
+
+  // 4. The Feed Detection (Newsletters / Digests)
   const isFeedSender = senderAddresses.some((addr) =>
     FEED_SENDER_PATTERNS.some((pattern) => pattern.test(addr))
   );
@@ -114,17 +144,17 @@ export function classifyThreadStream(thread: Thread): 'primary' | 'feed' | 'pape
     return 'feed';
   }
 
-  // 3. Paper Trail Detection (Receipts / Invoices / 2FA / Alerts)
+  // 5. Paper Trail Detection (Receipts / Invoices / 2FA / Alerts)
   const isPaperSender = senderAddresses.some((addr) =>
     PAPER_TRAIL_SENDER_PATTERNS.some((pattern) => pattern.test(addr))
   );
   const isPaperSubject = PAPER_TRAIL_SUBJECT_PATTERNS.some((pattern) => pattern.test(subject));
-  const hasPaperTag = tags.some((t) => /receipt|paper_trail|transactional|invoice/i.test(t));
+  const hasPaperTag = tags.some((t) => /receipt|paper_trail|transactional|invoice|clef_automated|clef_cat:(?:automated|finance)/i.test(t));
 
   if (isPaperSender || isPaperSubject || hasPaperTag) {
     return 'paper_trail';
   }
 
-  // 4. Default: Primary
+  // 6. Default: Primary
   return 'primary';
 }

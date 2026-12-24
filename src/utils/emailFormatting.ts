@@ -7,10 +7,10 @@ const LINK_STYLE = 'color:#0b57d0;text-decoration:underline;';
 function ensureStyle(html: string, tag: string, style: string): string {
   return html.replace(new RegExp(`<${tag}\\b([^>]*)>`, 'gi'), (_match, attrs: string) => {
     if (attrs.includes(style)) return `<${tag}${attrs}>`;
-    if (/style\s*=/i.test(attrs)) {
+    if (/(?:^|\s)style\s*=/i.test(attrs)) {
       const next = attrs.replace(
-        /style\s*=\s*(["'])([\s\S]*?)\1/i,
-        (_all, quote: string, css: string) => `style=${quote}${css.replace(/;?\s*$/, ';')}${style}${quote}`
+        /(^|\s)style\s*=\s*(["'])([\s\S]*?)\2/i,
+        (_all, lead: string, quote: string, css: string) => `${lead}style=${quote}${css.replace(/;?\s*$/, ';')}${style}${quote}`
       );
       return `<${tag}${next}>`;
     }
@@ -43,7 +43,7 @@ function decodeEntities(value: string): string {
 /** Plain-text version that keeps bullets and numbers from the rich message. */
 export function plainTextFromHtml(html: string): string {
   if (!html) return '';
-  let text = html;
+  let text = html.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
   text = text.replace(/<ol\b[^>]*>([\s\S]*?)<\/ol>/gi, (_match, inner: string) => {
     let index = 0;
     return `\n${inner.replace(/<li\b[^>]*>/gi, () => `\n${++index}. `).replace(/<\/li>/gi, '')}\n`;

@@ -215,6 +215,10 @@ export const RichTextEditor = forwardRef<RichTextEditorRef, RichTextEditorProps>
     const [isFocused, setIsFocused] = useState(false);
     const [showToolbar, setShowToolbar] = useState(showToolbarDefault);
 
+    useEffect(() => {
+      setShowToolbar(showToolbarDefault);
+    }, [showToolbarDefault]);
+
     // Active format states
     const [isBold, setIsBold] = useState(false);
     const [isItalic, setIsItalic] = useState(false);
@@ -461,9 +465,11 @@ export const RichTextEditor = forwardRef<RichTextEditorRef, RichTextEditorProps>
     };
 
     const insertLink = () => {
-      const url = window.prompt('Enter link URL (e.g. https://example.com):', '');
+      const url = window.prompt('Enter link URL (e.g. https://example.com or mailto:name@example.com):', '');
       if (!url || !url.trim()) return;
-      const formatted = /^https?:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+      const trimmed = url.trim();
+      if (/^(?:javascript|vbscript|data):/i.test(trimmed)) return;
+      const formatted = /^(?:https?:\/\/|mailto:|tel:)/i.test(trimmed) ? trimmed : `https://${trimmed}`;
       exec('createLink', formatted);
     };
 

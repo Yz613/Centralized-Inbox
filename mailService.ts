@@ -195,7 +195,7 @@ export async function verifyMailConnection(config: MailServerConfig): Promise<Ve
     } catch (err: any) {
       const serverResponse = err?.responseText || err?.response || '';
       let helpfulMsg = serverResponse || err?.message || 'IMAP Authentication failed.';
-      const isZoho = config.imapHost.includes('zoho') || config.email.includes('zoho');
+      const isZoho = config.imapHost.toLowerCase().includes('zoho') || config.email.toLowerCase().includes('zoho');
 
       if (serverResponse.includes('enable IMAP') || serverResponse.includes('administrator')) {
         helpfulMsg = `Zoho IMAP is disabled for this account: "${serverResponse}". Fix: In Zoho Mail (mail.zoho.com) > Settings ⚙️ > Mail Accounts > POP/IMAP, check IMAP Access ON. If your email is under an organization domain, your administrator must enable IMAP under mailadmin.zoho.com > Users > Mail Settings > IMAP Access.`;
@@ -309,7 +309,7 @@ export async function fetchImapPage(params: {
     logger: false, emitLogs: false, connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000,
     tls: { servername: params.config.imapHost },
   });
-  const parsedItems: { uid: number; folder: string; validity: string; flags: Set<string>; internalDate: Date; mail: ParsedMail; spam: ReturnType<typeof assessSpam> }[] = [];
+  const parsedItems: { uid: number; folder: string; specialUse?: string; validity: string; flags: Set<string>; internalDate: Date; mail: ParsedMail; spam: ReturnType<typeof assessSpam> }[] = [];
   let pending = false;
   let folder = '';
   let stage = 'Connect';
@@ -362,8 +362,10 @@ export async function fetchImapPage(params: {
                 return { filename:att.filename,contentType:att.mimeType,content,size:content.byteLength };
               }),
             } as unknown as ParsedMail;
-            parsedItems.push({ uid: message.uid, folder, validity, flags: message.flags || new Set(),
-              internalDate: new Date(message.internalDate || Date.now()), mail,
+            const parsedInternalDate = message.internalDate ? new Date(message.internalDate) : new Date();
+            const safeInternalDate = Number.isFinite(parsedInternalDate.getTime()) ? parsedInternalDate : new Date();
+            parsedItems.push({ uid: message.uid, folder, specialUse: folders[index].specialUse, validity, flags: message.flags || new Set(),
+              internalDate: safeInternalDate, mail,
               spam: assessSpam({ folder, specialUse:folders[index].specialUse,headers:parsed.headers,subject:parsed.subject }) });
           }
           if (parsedItems.length !== page.length) throw new Error(`Incomplete download from ${folder}; the page will be retried.`);
@@ -384,12 +386,23 @@ export async function fetchImapPage(params: {
   } finally {
     try { await client.logout(); } catch { client.close(); }
   }
+  const folderKind = (folderName: string, specialUse?: string): 'trash' | 'sent' | 'drafts' | 'archive' | 'spam' | 'inbox' => {
+    const su = (specialUse || '').toLowerCase();
+    if (su === '\\trash' || /(?:^|[/\\])(trash|deleted(?:\s+items|\s+messages)?|bin)$/i.test(folderName)) return 'trash';
+    if (su === '\\sent' || /(?:^|[/\\])(sent(?:\s+mail|\s+items|\s+messages)?)$/i.test(folderName)) return 'sent';
+    if (su === '\\drafts' || /(?:^|[/\\])drafts?$/i.test(folderName)) return 'drafts';
+    if (su === '\\junk' || /(?:^|[/\\])(spam|junk|junk e-?mail)$/i.test(folderName)) return 'spam';
+    if (su === '\\archive' || /(?:^|[/\\])(archive|all mail)$/i.test(folderName)) return 'archive';
+    return 'inbox';
+  };
+
   // Convert each into a UnifiedMessage
   const unifiedMessages: (UnifiedMessage & {
     normSubject: string;
     rawMessageId?: string;
     isRead: boolean;
     isStarred: boolean;
+    folderRole: ReturnType<typeof folderKind>;
     spam: ReturnType<typeof assessSpam>;
   })[] = [];
 
@@ -461,6 +474,7 @@ export async function fetchImapPage(params: {
       messageId: mail.messageId,
       rawMessageId: mail.messageId,
       spam: item.spam,
+      folderRole: folderKind(item.folder, item.specialUse),
       inReplyTo: mail.inReplyTo,
       references,
       attachments: attachments.length > 0 ? attachments : undefined,
@@ -526,6 +540,13 @@ export async function fetchImapPage(params: {
     });
 
     const participants = Array.from(participantsMap.values());
+    const roles = new Set(msgs.map((m) => m.folderRole));
+    const folderTags: string[] = [];
+    if (roles.has('trash')) folderTags.push('TRASH');
+    if (roles.has('sent')) folderTags.push('SENT');
+    if (roles.has('drafts')) folderTags.push('DRAFT');
+    if (roles.has('spam')) folderTags.push('SPAM');
+    const isArchivedFolder = roles.size === 1 && roles.has('archive');
 
     threads.push({
       id: threadId,
@@ -540,10 +561,10 @@ export async function fetchImapPage(params: {
       messageCount: msgs.length,
       isRead: !isAnyUnread,
       isStarred: isAnyStarred,
-      isArchived: false,
-      tags: [channel.toUpperCase(), 'LIVE_IMAP'],
+      isArchived: isArchivedFolder,
+      tags: Array.from(new Set([channel.toUpperCase(), 'LIVE_IMAP', ...folderTags])),
       ...msgs.find(m => m.spam.spamStatus)?.spam,
-      messages: msgs.map(({ normSubject, rawMessageId, isRead, isStarred, spam, ...rest }) => rest),
+      messages: msgs.map(({ normSubject, rawMessageId, isRead, isStarred, folderRole, spam, ...rest }) => rest),
     });
   });
 

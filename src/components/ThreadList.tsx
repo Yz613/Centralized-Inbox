@@ -12,6 +12,7 @@ import {
   Mail,
   MailOpen,
   Trash2,
+  RotateCcw,
   Square,
   CheckSquare,
   Check,
@@ -20,9 +21,11 @@ import {
 import { SpamBadge } from './SpamReview';
 import { ProjectMoveMenu } from './ProjectMoveMenu';
 import { getSpamStatus } from '../utils/spam';
+import { isThreadTrashed } from '../utils/trash';
 import { getSnoozeUntil, snoozeTonightIso } from '../utils/operatorPrefs';
 import { formatScheduleLabel } from '../utils/scheduledMail';
 import { useIsMobile } from '../utils/useIsMobile';
+import { computeVirtualWindow } from '../utils/virtualWindow';
 
 // Keep gesture state per row so scrolling and tapping other conversations stay independent.
 const SwipeToDelete: React.FC<{
@@ -193,6 +196,7 @@ export const ThreadList: React.FC<ThreadListProps> = ({
     toggleArchive,
     markThreadRead,
     deleteThread,
+    restoreThread,
     moveThreadToProject,
     snoozeThreadUntil,
     inboxes,
@@ -216,26 +220,39 @@ export const ThreadList: React.FC<ThreadListProps> = ({
   const isMobile = useIsMobile();
   const lastCheckedIndex = useRef<number | null>(null);
   const [openMoveThreadId, setOpenMoveThreadId] = useState<string | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(720);
 
-  const [renderLimit, setRenderLimit] = useState(ROWS_PER_PAGE);
-  const loadMoreRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    setRenderLimit(ROWS_PER_PAGE);
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    setViewportHeight(el.clientHeight || 720);
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (scrollContainerRef.current) setViewportHeight(scrollContainerRef.current.clientHeight || 720);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [filteredThreads.length]);
+
+  useEffect(() => {
+    setScrollTop(0);
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
   }, [viewFilter, activeStream, selectedProjectId, selectedInboxId, searchQuery]);
-  const selectedIndex = selectedThreadId ? filteredThreads.findIndex((t) => t.id === selectedThreadId) : -1;
-  const visibleCount = Math.min(filteredThreads.length, Math.max(renderLimit, selectedIndex + ROWS_PER_PAGE / 2));
-  const hasMoreRows = visibleCount < filteredThreads.length;
-  useEffect(() => {
-    const sentinel = loadMoreRef.current;
-    if (!sentinel || !hasMoreRows) return;
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        setRenderLimit((limit) => limit + ROWS_PER_PAGE);
-      }
-    }, { rootMargin: '600px' });
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [hasMoreRows, visibleCount]);
+
+  const useVirtual = filteredThreads.length > 80;
+  const estimatedRowHeight = isMobile ? 96 : readingPaneMode === 'split' ? 88 : 44;
+  const virtualWindow = useVirtual
+    ? computeVirtualWindow({
+        totalCount: filteredThreads.length,
+        itemHeight: estimatedRowHeight,
+        scrollTop,
+        viewportHeight,
+        overscan: 10,
+      })
+    : { startIndex: 0, endIndex: filteredThreads.length, topPadding: 0, bottomPadding: 0 };
+  const visibleSlice = filteredThreads.slice(virtualWindow.startIndex, virtualWindow.endIndex);
 
   // ALL HOOKS MUST BE DECLARED UNCONDITIONALLY BEFORE ANY EARLY RETURNS
   const userInboxEmails = React.useMemo(
@@ -263,6 +280,7 @@ export const ThreadList: React.FC<ThreadListProps> = ({
 
   const projectsMap = React.useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const inboxesMap = React.useMemo(() => new Map(inboxes.map((i) => [i.id, i])), [inboxes]);
+  const selectedIdSet = React.useMemo(() => new Set(selectedThreadIds), [selectedThreadIds]);
   const getInboxInfo = (inboxId: string) => inboxesMap.get(inboxId);
 
   const getAvatarBg = (name: string) => {
@@ -426,6 +444,8 @@ export const ThreadList: React.FC<ThreadListProps> = ({
         <h3 className="text-sm font-bold text-[#1f1f1f] mb-1">
           {viewFilter === 'spam'
             ? 'Spam is empty'
+            : viewFilter === 'trash'
+            ? 'Trash is empty'
             : viewFilter === 'unread'
             ? 'No unread messages'
             : viewFilter === 'all' && activeStream === 'paper_trail'
@@ -435,6 +455,8 @@ export const ThreadList: React.FC<ThreadListProps> = ({
         <p className="text-xs text-slate-600 max-w-xs leading-relaxed">
           {viewFilter === 'spam'
             ? 'Messages your provider flags, or that you mark as spam, show up here.'
+            : viewFilter === 'trash'
+            ? 'Deleted conversations stay here so you can restore them to your inbox or delete them forever.'
             : viewFilter === 'unread'
             ? "You're all caught up! There are no unread emails in your inbox."
             : viewFilter === 'all' && activeStream === 'paper_trail'
@@ -450,10 +472,18 @@ export const ThreadList: React.FC<ThreadListProps> = ({
   }
 
   return (
-    <div className="flex-1 overflow-y-auto divide-y divide-slate-100 bg-white">
-      {filteredThreads.slice(0, visibleCount).map((thread, idx) => {
+    <div
+      ref={scrollContainerRef}
+      onScroll={useVirtual ? (e) => setScrollTop(e.currentTarget.scrollTop) : undefined}
+      className="flex-1 overflow-y-auto divide-y divide-slate-100 bg-white"
+    >
+      {virtualWindow.topPadding > 0 && (
+        <div style={{ height: `${virtualWindow.topPadding}px` }} aria-hidden="true" />
+      )}
+      {visibleSlice.map((thread, localIdx) => {
+        const idx = virtualWindow.startIndex + localIdx;
         const isSelected = thread.id === selectedThreadId;
-        const isChecked = selectedThreadIds.includes(thread.id);
+        const isChecked = selectedIdSet.has(thread.id);
         const targetInbox = getInboxInfo(thread.inboxId);
         const hasAttachments = thread.messages.some(
           (m) => m.attachments && m.attachments.length > 0
@@ -600,7 +630,47 @@ export const ThreadList: React.FC<ThreadListProps> = ({
                 </div>
               </div>
 
+              {/* Mobile Trash actions */}
+              {viewFilter === 'trash' && (
+                <div className="flex items-center gap-1.5 mt-1.5" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    onClick={() => restoreThread(thread.id)}
+                    className="px-2.5 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Restore</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteThread(thread.id)}
+                    className="px-2.5 py-0.5 rounded-full bg-red-50 text-red-700 text-[10px] font-bold border border-red-200"
+                  >
+                    Delete forever
+                  </button>
+                </div>
+              )}
+
               {/* Mobile Spam actions */}
+              {viewFilter === 'trash' && (
+                <div className="flex items-center gap-1.5 pt-0.5" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    onClick={() => restoreThread(thread.id)}
+                    className="px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Restore</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteThread(thread.id)}
+                    className="px-2 py-0.5 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold border border-red-200 cursor-pointer"
+                  >
+                    Delete forever
+                  </button>
+                </div>
+              )}
               {viewFilter === 'spam' && (
                 <div className="flex items-center gap-1.5 mt-1.5" onClick={(e) => e.stopPropagation()}>
                   <button
@@ -629,7 +699,7 @@ export const ThreadList: React.FC<ThreadListProps> = ({
           return (
             <SwipeToDelete
               key={thread.id}
-              disabled={selectionMode || selectedThreadIds.length > 0}
+              disabled={selectionMode || selectedThreadIds.length > 0 || viewFilter === 'trash'}
               onDelete={() => deleteThread(thread.id)}
             >
               {renderMobileRow()}
@@ -796,6 +866,25 @@ export const ThreadList: React.FC<ThreadListProps> = ({
                   )}
                 </div>
               </div>
+              {viewFilter === 'trash' && (
+                <div className="flex items-center gap-1.5 pt-0.5" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    onClick={() => restoreThread(thread.id)}
+                    className="px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Restore</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteThread(thread.id)}
+                    className="px-2 py-0.5 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold border border-red-200 cursor-pointer"
+                  >
+                    Delete forever
+                  </button>
+                </div>
+              )}
               {viewFilter === 'spam' && (
                 <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                   <button
@@ -1008,7 +1097,26 @@ export const ThreadList: React.FC<ThreadListProps> = ({
                   openMoveThreadId === thread.id ? 'flex' : 'hidden group-hover:flex'
                 } items-center gap-0.5 animate-in fade-in duration-75`}
               >
-                {viewFilter === 'spam' && (
+                {viewFilter === 'trash' && (
+                <div className="flex items-center gap-1.5 pt-0.5" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    onClick={() => restoreThread(thread.id)}
+                    className="px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Restore</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteThread(thread.id)}
+                    className="px-2 py-0.5 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold border border-red-200 cursor-pointer"
+                  >
+                    Delete forever
+                  </button>
+                </div>
+              )}
+              {viewFilter === 'spam' && (
                   <>
                     <button
                       type="button"
@@ -1034,17 +1142,32 @@ export const ThreadList: React.FC<ThreadListProps> = ({
                     )}
                   </>
                 )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleArchive(thread.id);
-                  }}
-                  className="p-1.5 text-slate-600 hover:text-[#1f1f1f] hover:bg-slate-200/80 rounded-full transition cursor-pointer"
-                  title={thread.isArchived ? 'Unarchive (E)' : 'Archive (E)'}
-                >
-                  <Archive className="w-3.5 h-3.5" />
-                </button>
+                {isThreadTrashed(thread) ? (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      restoreThread(thread.id);
+                    }}
+                    className="px-2 py-1 text-xs font-semibold text-blue-700 hover:text-blue-900 hover:bg-blue-50 rounded-full transition cursor-pointer flex items-center gap-1"
+                    title="Restore to Inbox"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Restore</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleArchive(thread.id);
+                    }}
+                    className="p-1.5 text-slate-600 hover:text-[#1f1f1f] hover:bg-slate-200/80 rounded-full transition cursor-pointer"
+                    title={thread.isArchived ? 'Unarchive (E)' : 'Archive (E)'}
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={(e) => {
@@ -1052,7 +1175,7 @@ export const ThreadList: React.FC<ThreadListProps> = ({
                     deleteThread(thread.id);
                   }}
                   className="p-1.5 text-slate-600 hover:text-red-600 hover:bg-red-50 rounded-full transition cursor-pointer"
-                  title="Delete"
+                  title={isThreadTrashed(thread) ? 'Delete forever' : 'Move to Trash'}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -1098,7 +1221,9 @@ export const ThreadList: React.FC<ThreadListProps> = ({
           </div>
         );
       })}
-      {hasMoreRows && <div ref={loadMoreRef} className="h-px" aria-hidden="true" />}
+      {virtualWindow.bottomPadding > 0 && (
+        <div style={{ height: `${virtualWindow.bottomPadding}px` }} aria-hidden="true" />
+      )}
     </div>
   );
 };

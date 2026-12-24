@@ -19,14 +19,20 @@ export const ProjectSummaryModal: React.FC<ProjectSummaryModalProps> = ({ isOpen
   } = useInbox();
   const [summaryData, setSummaryData] = useState<{
     overview?: string;
+    summary?: string;
+    urgentAlert?: string | null;
     keyPoints?: string[];
     actionItems?: string[];
   } | null>(null);
+  const [summaryScopeId, setSummaryScopeId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [checkedItems, setCheckedItems] = useState<Record<number, boolean>>({});
+  const scopeKey = activeProject?.id || 'all';
 
   const fetchSummary = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const res = await fetch('/api/ai/project-summary', {
         method: 'POST',
@@ -51,25 +57,30 @@ export const ProjectSummaryModal: React.FC<ProjectSummaryModalProps> = ({ isOpen
         }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        setSummaryData(data);
-        if (Array.isArray(data.actionItems) && data.actionItems.length > 0) {
-          addFollowUpItems(data.actionItems, activeProject?.id || selectedProjectId);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.error || 'Could not generate AI briefing right now.');
+        return;
       }
-    } catch (err) {
+      setSummaryData(data);
+      setSummaryScopeId(scopeKey);
+      setCheckedItems({});
+      if (Array.isArray(data.actionItems) && data.actionItems.length > 0) {
+        addFollowUpItems(data.actionItems, activeProject?.id || selectedProjectId);
+      }
+    } catch (err: any) {
       console.error(err);
+      setErrorMsg(err?.message || 'Failed to connect to AI briefing service.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (isOpen && !summaryData && !loading) {
-      fetchSummary();
+    if (isOpen && (summaryScopeId !== scopeKey || !summaryData) && !loading) {
+      void fetchSummary();
     }
-  }, [isOpen, activeProject?.id]);
+  }, [isOpen, scopeKey]);
 
   if (!isOpen) return null;
 
@@ -124,15 +135,37 @@ export const ProjectSummaryModal: React.FC<ProjectSummaryModalProps> = ({ isOpen
                 Extracting open action items, customer requests, and administrative notifications.
               </p>
             </div>
+          ) : errorMsg ? (
+            <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs font-medium text-center space-y-2">
+              <p>{errorMsg}</p>
+              <button
+                type="button"
+                onClick={fetchSummary}
+                className="px-3 py-1 rounded-lg bg-red-600 text-white font-semibold hover:bg-red-700 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
           ) : summaryData ? (
             <>
+              {/* Urgent Alert Banner (when flagged by AI) */}
+              {summaryData.urgentAlert && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <h4 className="font-bold text-rose-950 text-[11px] uppercase tracking-wider">Urgent Attention</h4>
+                    <p className="mt-0.5 font-medium leading-relaxed">{summaryData.urgentAlert}</p>
+                  </div>
+                </div>
+              )}
+
               {/* Executive Overview */}
               <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-300">
                 <h4 className="font-bold text-indigo-900 mb-1 text-xs uppercase tracking-wider">
                   Executive Briefing
                 </h4>
                 <p className="text-[#1f1f1f] leading-relaxed font-medium">
-                  {summaryData.overview}
+                  {summaryData.overview || summaryData.summary || 'No executive summary returned.'}
                 </p>
               </div>
 

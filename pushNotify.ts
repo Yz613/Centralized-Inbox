@@ -129,11 +129,12 @@ export function alertsToSend(alerts: IncomingAlert[], mode: 'live' | 'recent', n
   const chosen = new Map<string, IncomingAlert>();
   for (const alert of alerts) {
     if (alert.spamStatus === 'suspected') continue;
+    if (Array.isArray(alert.tags) && alert.tags.some((t) => String(t).toUpperCase() === 'TRASH')) continue;
     if (mode === 'recent') {
       const sentAt = Date.parse(alert.timestamp);
       if (!Number.isFinite(sentAt) || now - sentAt > RECENT_MS || sentAt - now > 60 * 60 * 1000) continue;
     }
-    if (alert.clefDecision) {
+    if (alert.clefDecision && alert.clefDecision.mode === 'primary') {
       const dec = alert.clefDecision;
       const choices = dec.selectedChoices || {};
       const probs = dec.probabilityDistributions || {};

@@ -34,6 +34,7 @@ export const GMAIL_PRESET = {
 
 export async function verifyLiveMailConnection(params: {
   email: string;
+  inboxId?: string;
   appPassword?: string;
   password?: string;
   imapHost?: string;
@@ -143,21 +144,29 @@ export interface StoredMailReadOptions {
 export async function fetchStoredThreads(updatedSince?: string, options: StoredMailReadOptions = {}): Promise<Thread[]> {
   const threads: Thread[] = [];
   let cursor: string | undefined;
+  const seenCursors = new Set<string>();
   do {
     const params = new URLSearchParams({ limit: '50' });
     if (updatedSince) params.set('updatedSince', updatedSince);
     if (cursor) params.set('cursor', cursor);
     options.signal?.throwIfAborted();
     const response = await fetch(`/api/threads?${params}`, { signal: options.signal });
+    const isAuthRedirect = response.redirected && new URL(response.url, 'http://local').pathname === '/login';
+    if (response.status === 401 || isAuthRedirect) {
+      throw new Error('Your session expired. Sign in again.');
+    }
     if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
-      throw new Error(response.status === 401 ? 'Your session expired. Sign in again.' : 'Could not refresh stored mail. Displaying cached messages.');
+      throw new Error('Could not refresh stored mail. Displaying cached messages.');
     }
     const page = await response.json();
     if (!Array.isArray(page.threads)) throw new Error('Invalid mail response. Displaying cached messages.');
     threads.push(...page.threads);
     options.signal?.throwIfAborted();
     options.onPage?.(page.threads);
-    cursor = page.nextCursor || undefined;
+    const nextCursor = page.nextCursor ? String(page.nextCursor) : undefined;
+    if (nextCursor && seenCursors.has(nextCursor)) break;
+    if (nextCursor) seenCursors.add(nextCursor);
+    cursor = nextCursor;
   } while (cursor);
   return threads;
 }
@@ -173,7 +182,13 @@ export function parseMailRevision(revision: string): { count: number; updatedAt:
 
 export async function fetchMailRevision(signal?: AbortSignal): Promise<string> {
   const response = await fetch('/api/mail/revision', { signal });
-  if (!response.ok) throw new Error('Could not verify the latest mail. Displaying cached messages.');
+  const isAuthRedirect = response.redirected && new URL(response.url, 'http://local').pathname === '/login';
+  if (response.status === 401 || isAuthRedirect) {
+    throw new Error('Your session expired. Sign in again.');
+  }
+  if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
+    throw new Error('Could not verify the latest mail. Displaying cached messages.');
+  }
   const body = await response.json();
   if (typeof body.revision !== 'string') throw new Error('Invalid mail revision. Displaying cached messages.');
   return body.revision;
@@ -184,7 +199,9 @@ export async function fetchStableStoredThreads(updatedSince?: string, options: S
   for (let attempt = 0; attempt < 3; attempt++) {
     options.signal?.throwIfAborted();
     const before = await fetchMailRevision(options.signal);
-    const threads = await fetchStoredThreads(updatedSince, options);
+    // Only stream intermediate pages on attempt 0 so retries do not duplicate UI churn
+    const pageOpts = attempt === 0 ? options : { signal: options.signal };
+    const threads = await fetchStoredThreads(updatedSince, pageOpts);
     const after = await fetchMailRevision(options.signal);
     if (before === after) return { threads, revision: after };
   }
@@ -195,6 +212,10 @@ export async function saveGmailPage(threads: Thread[]) {
   const response = await fetch('/api/import/batch', {
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({threads}),
   });
-  const data = await response.json();
+  const isAuthRedirect = response.redirected && new URL(response.url, 'http://local').pathname === '/login';
+  if (response.status === 401 || isAuthRedirect) {
+    throw new Error('Your session expired. Sign in again.');
+  }
+  const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.success) throw new Error(data.error || 'Could not save Gmail messages. Sync will retry.');
 }

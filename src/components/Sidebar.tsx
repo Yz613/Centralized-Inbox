@@ -15,11 +15,13 @@ import {
   Send,
   Receipt,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { threadInMailbox } from '../utils/mergeThreads';
 import { isThreadSnoozed, lastMessageOutgoing } from '../utils/operatorPrefs';
 import { classifyThreadStream } from '../utils/streamClassification';
 import { getSpamStatus, spamNeedsReview } from '../utils/spam';
+import { isThreadTrashed } from '../utils/trash';
 
 interface SidebarProps {
   onOpenNewProject: () => void;
@@ -57,14 +59,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const [projectsOpen, setProjectsOpen] = useState(true);
   const [allMailboxesOpen, setAllMailboxesOpen] = useState(false);
-  // Default: start with all projects expanded so connected emails are immediately visible
-  const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(
-    () => new Set(projects.map((p) => p.id))
-  );
+  // Track collapsed projects (instead of expanded) so async-loaded and newly created projects start expanded
+  const [collapsedProjectIds, setCollapsedProjectIds] = useState<Set<string>>(() => new Set());
 
   const toggleProjectExpand = (projId: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    setExpandedProjectIds((prev) => {
+    setCollapsedProjectIds((prev) => {
       const next = new Set(prev);
       if (next.has(projId)) {
         next.delete(projId);
@@ -84,10 +84,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
     let sentTotal = 0;
     let needsReplyTotal = 0;
     let archivedTotal = 0;
+    let trashedTotal = 0;
+    let allMailTotal = 0;
+    let snoozedTotal = 0;
 
     for (const t of unifiedThreads) {
+      if (isThreadTrashed(t)) {
+        trashedTotal++;
+        continue;
+      }
+      allMailTotal++;
       const spamSuspected = getSpamStatus(t) === 'suspected';
-      const inInbox = !t.isArchived && !spamSuspected;
+      const snoozed = isThreadSnoozed(t.id);
+      if (snoozed && !spamSuspected) snoozedTotal++;
+      const inInbox = !t.isArchived && !spamSuspected && !snoozed;
       const stream = classifyThreadStream(t);
 
       if (inInbox && !t.isRead) {
@@ -111,19 +121,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
       sentTotal,
       needsReplyTotal,
       archivedTotal,
+      trashedTotal,
+      allMailTotal,
+      snoozedTotal,
     };
   }, [unifiedThreads]);
-
-  const snoozedTotal = useMemo(() => {
-    return threads.filter((t) => isThreadSnoozed(t.id) && getSpamStatus(t) !== 'suspected').length;
-  }, [threads]);
 
   const scheduledTotal = scheduledMail.length;
 
   const projectUnreadCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const t of unifiedThreads) {
-      if (!t.isArchived && !t.isRead) {
+      if (!t.isArchived && !t.isRead && !isThreadTrashed(t) && getSpamStatus(t) !== 'suspected' && !isThreadSnoozed(t.id)) {
         map.set(t.projectId, (map.get(t.projectId) || 0) + 1);
       }
     }
@@ -149,6 +158,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     sentTotal,
     needsReplyTotal,
     archivedTotal,
+    trashedTotal,
+    allMailTotal,
+    snoozedTotal,
   } = counts;
 
   return (
@@ -394,7 +406,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <Mail className="w-4 h-4 shrink-0 text-[#202124]" />
             <span>All Mail</span>
           </div>
-          <span className="text-xs text-[#202124] font-bold">{unifiedThreads.length}</span>
+          <span className="text-xs text-[#202124] font-bold">{allMailTotal}</span>
         </button>
 
         {/* Archived */}
@@ -460,7 +472,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onNavigate?.();
           }}
           className={`w-full flex items-center justify-between pl-6 pr-4 py-2.5 rounded-r-full text-sm font-semibold transition cursor-pointer ${
-            viewFilter === 'spam'
+            selectedProjectId === 'all' && selectedInboxId === 'all' && viewFilter === 'spam'
               ? 'bg-[#d3e3fd] text-[#001d35] font-bold'
               : 'text-[#202124] hover:bg-slate-200/70'
           }`}
@@ -472,6 +484,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {spamReviewCount > 0 && (
             <span className="text-xs px-2 py-0.2 rounded-full bg-amber-100 text-amber-950 font-bold">
               {spamReviewCount}
+            </span>
+          )}
+        </button>
+
+        {/* Trash */}
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedProjectId('all');
+            setSelectedInboxId('all');
+            setSelectedThreadId(null);
+            setViewFilter('trash');
+            setActiveStream('all');
+            onNavigate?.();
+          }}
+          className={`w-full flex items-center justify-between pl-6 pr-4 py-2.5 rounded-r-full text-sm font-semibold transition cursor-pointer ${
+            selectedProjectId === 'all' && selectedInboxId === 'all' && viewFilter === 'trash'
+              ? 'bg-[#d3e3fd] text-[#001d35] font-bold'
+              : 'text-[#202124] hover:bg-slate-200/70'
+          }`}
+        >
+          <div className="flex items-center gap-4">
+            <Trash2 className="w-4 h-4 shrink-0 text-[#202124]" />
+            <span>Trash</span>
+          </div>
+          {trashedTotal > 0 && (
+            <span className="text-xs text-[#202124] font-bold">
+              {trashedTotal}
             </span>
           )}
         </button>
@@ -521,7 +561,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const isAllInboxesSelected = isProjectSelected && selectedInboxId === 'all';
               const projInboxes = inboxesByProject.get(proj.id) || [];
               const unreadCount = projectUnreadCounts.get(proj.id) || 0;
-              const isExpanded = expandedProjectIds.has(proj.id);
+              const isExpanded = !collapsedProjectIds.has(proj.id);
 
               return (
                 <div key={proj.id} className="space-y-0.5">
@@ -604,10 +644,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     <div className="ml-5 pl-2.5 border-l-2 border-slate-300/80 space-y-0.5 my-0.5 animate-in fade-in duration-100">
                       {projInboxes.map((inbox) => {
                         const isInboxSelected = selectedProjectId === proj.id && selectedInboxId === inbox.id;
-                        const boxThreads = threads.filter(
-                          (t) => !t.isArchived && t.projectId === proj.id && threadInMailbox(t, inbox.id)
-                        );
-                        const inboxUnread = boxThreads.filter((t) => !t.isRead).length;
+                        const inboxUnread = inbox.unreadCount || 0;
 
                         return (
                           <button
@@ -716,10 +753,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="space-y-0.5 animate-in fade-in duration-100">
               {inboxes.map((inbox) => {
                 const isSelected = selectedInboxId === inbox.id;
-                const boxThreads = threads.filter(
-                  (t) => !t.isArchived && threadInMailbox(t, inbox.id)
-                );
-                const unreadCount = boxThreads.filter((t) => !t.isRead).length;
+                const unreadCount = inbox.unreadCount || 0;
 
                 return (
                   <button

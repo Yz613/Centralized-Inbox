@@ -27,7 +27,7 @@ import { appendAddress, hasSendableContent } from '../utils/replyMentions';
 import { plainTextFromHtml } from '../utils/emailFormatting';
 import { formatScheduleLabel } from '../utils/scheduledMail';
 import { ScheduleSendButton } from './ScheduleSendButton';
-import { filesToAttachments } from '../utils/composeMedia';
+import { escapeHtml, filesToAttachments } from '../utils/composeMedia';
 import { EmojiMenu } from './EmojiMenu';
 import { MentionMenu, sameMention } from './MentionMenu';
 
@@ -44,6 +44,7 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
     selectedProjectId,
     sendNewMessage,
     scheduleNewMessage,
+    scheduleReply,
     sendReply,
     isGoogleConnected,
     canSendFromInbox,
@@ -104,13 +105,17 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
 
   useEffect(() => {
     if (availableInboxes.length > 0) {
+      // Keep explicit synthetic/popped-out reply inbox if user is replying from it
+      if (replyThreadId && fromInboxId && (fromInboxId.startsWith('sent-to-') || inboxes.some((i) => i.id === fromInboxId))) {
+        return;
+      }
       if (!fromInboxId || !availableInboxes.some((i) => i.id === fromInboxId)) {
         setFromInboxId(availableInboxes[0].id);
       }
-    } else if (fromInboxId) {
+    } else if (fromInboxId && !replyThreadId) {
       setFromInboxId('');
     }
-  }, [projectId, availableInboxes, fromInboxId]);
+  }, [projectId, availableInboxes, fromInboxId, replyThreadId, inboxes]);
 
   useEffect(() => {
     if (selectedProjectId !== 'all') {
@@ -218,10 +223,19 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
       .slice(0, 5);
   }, [contacts, projectId]);
 
-  // Persist compose drafts strictly per-project, and never overwrite fresh compose drafts with popped-out replies
+  // Persist compose drafts strictly per-project, and clear when emptied
+  const hadComposeDraftRef = useRef(false);
   useEffect(() => {
     if (!isOpen || replyThreadId) return;
-    if (!body.trim() && !bodyHtml.trim() && !subject.trim() && !toAddress.trim()) return;
+    const hasContent = Boolean(body.trim() || plainTextFromHtml(bodyHtml).trim() || subject.trim() || toAddress.trim());
+    if (!hasContent) {
+      if (hadComposeDraftRef.current) {
+        clearComposeDraft(projectId);
+        hadComposeDraftRef.current = false;
+      }
+      return;
+    }
+    hadComposeDraftRef.current = true;
     saveComposeDraft(
       {
         text: body,
@@ -289,14 +303,7 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
 
   const handleApplyAiSuggestion = (formattedHtml: string) => {
     setBodyHtml(formattedHtml);
-    const plainText = formattedHtml
-      .replace(/<li[^>]*>/gi, '• ')
-      .replace(/<\/li>/gi, '\n')
-      .replace(/<\/(p|ul|ol)>/gi, '\n\n')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, '')
-      .trim();
-    setBody(plainText);
+    setBody(plainTextFromHtml(formattedHtml));
     richEditorRef.current?.replaceContent(formattedHtml);
     setShowAiSuggestion(false);
   };
@@ -404,20 +411,37 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
 
   const handleSchedule = (when: Date) => {
     if (!toAddress.trim() || !subject.trim() || !hasSendableContent(body, bodyHtml, attachments.length) || !fromInboxId) return;
-    const saved = scheduleNewMessage({
-      sendAt: when.toISOString(),
-      projectId,
-      fromInboxId,
-      toAddress: toAddress.trim(),
-      toName: toName.trim() || undefined,
-      subject: subject.trim(),
-      body: body.trim() || plainTextFromHtml(bodyHtml),
-      html: bodyHtml.trim() || undefined,
-      channel: (currentInbox?.channel as ChannelType) || 'gmail',
-      cc: splitAddresses(ccInput),
-      bcc: splitAddresses(bccInput),
-      attachments: attachments.length > 0 ? attachments : undefined,
-    });
+    if (!isLiveProvider) {
+      setSendError('Sign in with Gmail to send from this inbox — it is free and does not need paid SMTP.');
+      return;
+    }
+    const saved = replyThreadId
+      ? scheduleReply({
+          threadId: replyThreadId,
+          sendAt: when.toISOString(),
+          text: body.trim() || plainTextFromHtml(bodyHtml),
+          html: bodyHtml.trim() || undefined,
+          fromInboxId,
+          subject: subject.trim(),
+          to: splitAddresses(toAddress),
+          cc: splitAddresses(ccInput),
+          bcc: splitAddresses(bccInput),
+          attachments: attachments.length > 0 ? attachments : undefined,
+        })
+      : scheduleNewMessage({
+          sendAt: when.toISOString(),
+          projectId,
+          fromInboxId,
+          toAddress: toAddress.trim(),
+          toName: toName.trim() || undefined,
+          subject: subject.trim(),
+          body: body.trim() || plainTextFromHtml(bodyHtml),
+          html: bodyHtml.trim() || undefined,
+          channel: (currentInbox?.channel as ChannelType) || 'gmail',
+          cc: splitAddresses(ccInput),
+          bcc: splitAddresses(bccInput),
+          attachments: attachments.length > 0 ? attachments : undefined,
+        });
     if (!saved.ok) {
       setSendError(saved.error || 'Could not schedule this message.');
       return;
@@ -432,6 +456,7 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
 
   const handleAiDraftSubjectAndBody = async () => {
     setIsDraftingAi(true);
+    setSendError(null);
     try {
       const res = await fetch('/api/ai/smart-reply', {
         method: 'POST',
@@ -446,21 +471,24 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
           tone: 'professional',
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.reply) {
-          const generatedText = data.reply;
-          const generatedHtml = generatedText
-            .split(/\n\n+/)
-            .map((p: string) => `<p style="margin-bottom: 12px; line-height: 1.6;">${p.replace(/\n/g, '<br>')}</p>`)
-            .join('');
-          setBody(generatedText);
-          setBodyHtml(generatedHtml);
-          richEditorRef.current?.replaceContent(generatedHtml);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSendError(data.error || 'AI draft generation failed.');
+        return;
       }
-    } catch (err) {
+      if (data.reply) {
+        const generatedText = String(data.reply);
+        const generatedHtml = generatedText
+          .split(/\n\n+/)
+          .map((p: string) => `<p style="margin-bottom: 12px; line-height: 1.6;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`)
+          .join('');
+        setBody(generatedText);
+        setBodyHtml(generatedHtml);
+        richEditorRef.current?.replaceContent(generatedHtml);
+      }
+    } catch (err: any) {
       console.error(err);
+      setSendError(err?.message || 'AI draft generation failed.');
     } finally {
       setIsDraftingAi(false);
     }
@@ -556,7 +584,7 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
                     type="button"
                     onClick={() => {
                       window.open(
-                        `/?action=compose&popout=true${replyThreadId ? `&thread=${replyThreadId}` : ''}`,
+                        `/?action=compose&popout=true${replyThreadId ? `&thread=${encodeURIComponent(replyThreadId)}` : ''}`,
                         '_blank',
                         'width=640,height=620,menubar=no,status=no,toolbar=no'
                       );
@@ -686,15 +714,14 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
                 <ContactAutosuggest
                   contacts={contacts}
                   currentProjectId={projectId}
-                  placeholder={toName ? `${toName} <${toAddress}>` : 'Recipients'}
+                  placeholder={toName ? `${toName} <${toAddress}>` : 'Recipients (comma separated)'}
                   required
                   value={toAddress}
                   onChange={setToAddress}
                   onSelectContact={(contact) => {
-                    setToAddress(contact.address);
-                    if (contact.name) setToName(contact.name);
+                    if (!toName.trim() && contact.name) setToName(contact.name);
                   }}
-                  mode="single"
+                  mode="multiple"
                   className="w-full text-xs text-[#1f1f1f] dark:text-slate-100 placeholder:text-slate-400 bg-transparent border-0 p-0 focus:outline-none focus:ring-0"
                 />
               </div>

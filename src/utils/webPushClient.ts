@@ -17,7 +17,9 @@ async function loadPhoneAlerts(): Promise<PreparedAlerts> {
     fetch('/api/push/public-key', { cache: 'no-store' }),
     navigator.serviceWorker.register('/sw.js'),
   ]);
-  if (!keyResponse.ok) throw new Error('Could not check the background alert settings.');
+  if (!keyResponse.ok || keyResponse.redirected) {
+    throw new Error('Could not check the background alert settings.');
+  }
   const keyData = await keyResponse.json().catch(() => null);
   if (!keyData?.configured || !keyData.publicKey) return 'unconfigured';
   const key = urlBase64ToBytes(String(keyData.publicKey).trim());
@@ -63,7 +65,7 @@ async function registerPhoneAlerts(): Promise<'ready' | 'unconfigured' | 'unsupp
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(subscription.toJSON()),
   });
-  if (!saved.ok) {
+  if (!saved.ok || saved.redirected) {
     const data = await saved.json().catch(() => ({}));
     throw new Error(data.error || 'Could not save this phone.');
   }
@@ -88,11 +90,19 @@ export async function disablePhoneAlerts() {
   await subscription.unsubscribe();
 }
 
+let sharedChimeAudioCtx: AudioContext | null = null;
+
 export function playNotificationChime() {
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!sharedChimeAudioCtx || sharedChimeAudioCtx.state === 'closed') {
+      sharedChimeAudioCtx = new AudioCtx();
+    }
+    const ctx = sharedChimeAudioCtx;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
@@ -102,6 +112,10 @@ export function playNotificationChime() {
     gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.35);
     osc.connect(gain);
     gain.connect(ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start();
     osc.stop(ctx.currentTime + 0.35);
   } catch {
@@ -121,8 +135,8 @@ export async function showForegroundNotification(title: string, body: string, ta
         await registration.showNotification(title, {
           body,
           tag,
-          icon: '/favicon.ico',
-          badge: '/favicon.ico',
+          icon: '/icon-192.png',
+          badge: '/icon-192.png',
           data: { url: tag === 'inbox-alerts-on' ? '/' : `/?thread=${encodeURIComponent(tag)}`, threadId: tag },
         });
         return;
@@ -169,7 +183,7 @@ export function phoneAlertStatusHint(status: 'ready' | 'unconfigured' | 'unsuppo
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const isIos = /iPhone|iPad|iPod/i.test(ua);
   const isMobile = /Android|iPhone|iPad|iPod/i.test(ua);
-  const isBrave = 'brave' in navigator || ua.includes('Brave');
+  const isBrave = typeof navigator !== 'undefined' && ('brave' in navigator || ua.includes('Brave'));
 
   if (isIos) {
     return 'For background alerts on iPhone, add this inbox to your Home Screen: tap Share (↑) → "Add to Home Screen", then open from your home screen.';

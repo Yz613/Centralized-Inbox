@@ -12,7 +12,15 @@ export const handleLogout = async (e?: React.MouseEvent) => {
     e.preventDefault();
   }
 
-  // 1. Sign out of Firebase if initialized
+  // 1. Unsubscribe Web Push notifications so a logged-out browser stops receiving alerts
+  try {
+    const { disablePhoneAlerts } = await import('./webPushClient');
+    await disablePhoneAlerts().catch(() => {});
+  } catch {
+    // Ignore errors during push unsubscribe
+  }
+
+  // 2. Sign out of Firebase if initialized
   try {
     const { logoutGoogle } = await import('../services/googleAuth');
     await logoutGoogle().catch(() => {});
@@ -37,6 +45,7 @@ export const handleLogout = async (e?: React.MouseEvent) => {
       'firebase',
       'login',
       'projectinbox_',
+      'gmail-sync-',
     ];
 
     for (let i = localStorage.length - 1; i >= 0; i--) {

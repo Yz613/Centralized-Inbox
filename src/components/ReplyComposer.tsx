@@ -33,7 +33,7 @@ import {
   uniqueRecipients,
   type RecipientChip,
 } from '../utils/replyMentions';
-import { filesToAttachments } from '../utils/composeMedia';
+import { escapeHtml, filesToAttachments } from '../utils/composeMedia';
 import { plainTextFromHtml } from '../utils/emailFormatting';
 import { formatScheduleLabel } from '../utils/scheduledMail';
 import { ScheduleSendButton } from './ScheduleSendButton';
@@ -230,7 +230,15 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
     }
   }, [thread.projectId, thread, inboxes, threadProjectInboxes, gmailSendAs]);
 
-  // Only persist a draft when the user actually authored content (never save empty default recipients)
+  // If inboxes loaded asynchronously after mount and selectedInboxId is empty, populate it
+  useEffect(() => {
+    if (!selectedInboxId && defaultInbox?.id) {
+      setSelectedInboxId(defaultInbox.id);
+    }
+  }, [selectedInboxId, defaultInbox?.id]);
+
+  // Only persist a draft when the user actually authored content; clear it once emptied
+  const hadDraftContentRef = useRef(Boolean(replyText.trim() || plainTextFromHtml(replyHtml).trim()));
   useEffect(() => {
     const hasAuthoredContent = Boolean(
       replyText.trim() ||
@@ -238,7 +246,14 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
         ccInput.trim() ||
         bccInput.trim()
     );
-    if (!hasAuthoredContent) return;
+    if (!hasAuthoredContent) {
+      if (hadDraftContentRef.current) {
+        clearDraft(thread.id);
+        hadDraftContentRef.current = false;
+      }
+      return;
+    }
+    hadDraftContentRef.current = true;
     const toList = toRecipients.map((person) => person.address).join(', ');
     saveDraft(thread.id, {
       text: replyText,
@@ -364,14 +379,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
 
   const handleApplyAiSuggestion = (formattedHtml: string) => {
     setReplyHtml(formattedHtml);
-    const plainText = formattedHtml
-      .replace(/<li[^>]*>/gi, '• ')
-      .replace(/<\/li>/gi, '\n')
-      .replace(/<\/(p|ul|ol)>/gi, '\n\n')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, '')
-      .trim();
-    setReplyText(plainText);
+    setReplyText(plainTextFromHtml(formattedHtml));
     richEditorRef.current?.replaceContent(formattedHtml);
     setShowAiSuggestion(false);
   };
@@ -539,8 +547,11 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
   // AI Smart Reply generator
   const handleGenerateSmartReply = async (tone = aiTone) => {
     setIsGeneratingAi(true);
+    setSendError(null);
     try {
-      const latestMsg = thread.messages[thread.messages.length - 1];
+      const latestMsg =
+        [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
+        thread.messages[thread.messages.length - 1];
       const res = await fetch('/api/ai/smart-reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -549,7 +560,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
           userRequested: true,
           threadSubject: thread.subject,
           latestMessage: latestMsg ? latestMsg.bodyText : thread.snippet,
-          senderName: recipientParticipant?.name || 'Customer',
+          senderName: latestMsg?.from?.name || recipientParticipant?.name || 'Customer',
           inboxEmail: activeSenderInbox?.email,
           inboxRole: activeSenderInbox?.role,
           channel: activeSenderInbox?.channel,
@@ -558,24 +569,27 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
         }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        if (data.reply) {
-          const plain = data.reply;
-          const html = plain
-            .split('\n\n')
-            .map((p: string) => `<p style="margin-bottom: 12px; line-height: 1.6;">${p.replace(/\n/g, '<br>')}</p>`)
-            .join('');
-          setReplyText(plain);
-          setReplyHtml(html);
-          richEditorRef.current?.replaceContent(html);
-        }
-        if (data.suggestions && Array.isArray(data.suggestions)) {
-          setAiSuggestions(data.suggestions);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSendError(data.error || 'Could not generate AI reply.');
+        return;
       }
-    } catch (err) {
+      if (data.reply) {
+        const plain = String(data.reply);
+        const html = plain
+          .split(/\n\n+/)
+          .map((p: string) => `<p style="margin-bottom: 12px; line-height: 1.6;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`)
+          .join('');
+        setReplyText(plain);
+        setReplyHtml(html);
+        richEditorRef.current?.replaceContent(html);
+      }
+      if (data.suggestions && Array.isArray(data.suggestions)) {
+        setAiSuggestions(data.suggestions);
+      }
+    } catch (err: any) {
       console.error('AI Smart Reply Error:', err);
+      setSendError(err?.message || 'AI draft generation failed.');
     } finally {
       setIsGeneratingAi(false);
       setShowAiModal(false);
@@ -749,11 +763,15 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
               <span>Different project inbox</span>
             </span>
           )}
-          {activeSenderInbox && isGoogleConnected && (
+          {activeSenderInbox && (
             <span className="text-xs text-[#3c4043] font-semibold">
-              {activeSenderInbox.channel === 'cloudflare' || canSendAsInbox(activeSenderInbox.email)
+              {activeSenderInbox.hasAppPassword || activeSenderInbox.appPassword || activeSenderInbox.zohoAppPassword
+                ? 'Sending directly via SMTP'
+                : activeSenderInbox.channel === 'cloudflare' || canSendAsInbox(activeSenderInbox.email)
                 ? 'Sending as this address'
-                : 'Gmail relay · Reply-To this inbox'}
+                : isGoogleConnected
+                ? 'Gmail relay · Reply-To this inbox'
+                : ''}
             </span>
           )}
         </div>
@@ -815,7 +833,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
               if (e.shiftKey) {
                 // Shift+click pops out to standalone browser window
                 window.open(
-                  `/?action=compose&thread=${thread.id}&popout=true`,
+                  `/?action=compose&thread=${encodeURIComponent(thread.id)}&popout=true`,
                   '_blank',
                   'width=640,height=620,menubar=no,status=no,toolbar=no'
                 );
@@ -995,9 +1013,10 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
               type="button"
               onClick={() => {
                 const nextText = replyText ? `${replyText}\n\n${suggestion}` : suggestion;
+                const safeSuggestion = escapeHtml(suggestion);
                 const nextHtml = replyHtml
-                  ? `${replyHtml}<p style="margin-bottom: 12px; line-height: 1.6;">${suggestion}</p>`
-                  : `<p style="margin-bottom: 12px; line-height: 1.6;">${suggestion}</p>`;
+                  ? `${replyHtml}<p style="margin-bottom: 12px; line-height: 1.6;">${safeSuggestion}</p>`
+                  : `<p style="margin-bottom: 12px; line-height: 1.6;">${safeSuggestion}</p>`;
                 setReplyText(nextText);
                 setReplyHtml(nextHtml);
                 richEditorRef.current?.replaceContent(nextHtml);

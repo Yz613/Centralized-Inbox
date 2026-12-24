@@ -1,3 +1,5 @@
+import { splitRecipientAddresses } from './recipientAddresses';
+
 export type AddressLike = string | { name?: string; address?: string };
 
 function labelFor(item: unknown): string {
@@ -26,11 +28,14 @@ export function formatAddressList(value: unknown): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of list) {
-    const label = labelFor(item);
-    const key = emailKey(label);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(label);
+    const candidates = typeof item === 'string' ? splitRecipientAddresses(item) : [labelFor(item)];
+    for (const candidate of candidates) {
+      const label = candidate.trim();
+      const key = emailKey(label);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(label);
+    }
   }
   return out;
 }

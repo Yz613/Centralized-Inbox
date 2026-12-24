@@ -56,7 +56,19 @@ function isListIntro(text: string): boolean {
  * Checks if a string contains comma/semicolon-separated items that should become a list
  */
 function tryExtractInlineList(text: string): { intro: string; items: string[] } | null {
-  const colonIndex = text.indexOf(':');
+  // Find a genuine list-introducing colon (ignore URLs like https://, mailto:, and timestamps like 10:30)
+  let colonIndex = -1;
+  for (let idx = 0; idx < text.length; idx++) {
+    if (text[idx] !== ':') continue;
+    if (text.slice(idx, idx + 3) === '://') {
+      idx += 2;
+      continue;
+    }
+    if (idx > 0 && /\d/.test(text[idx - 1]) && /\d/.test(text[idx + 1] || '')) continue;
+    if (/mailto$/i.test(text.slice(Math.max(0, idx - 6), idx))) continue;
+    colonIndex = idx;
+    break;
+  }
   if (colonIndex > 0 && colonIndex < text.length - 10) {
     const intro = text.slice(0, colonIndex + 1).trim();
     const rest = text.slice(colonIndex + 1).trim();
@@ -111,11 +123,23 @@ export function applyEmphasis(html: string): string {
         (match, prefix, date) => `${prefix ? `<b>${prefix}` : '<b>'}${date}</b>`
       );
 
-      // Specific times: 5pm, 10:30 AM, 2:00 PM (if not already captured in <b>)
-      res = res.replace(
-        /(?<!<b>[^\b]*)\b(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/gi,
-        '<b>$1</b>'
-      );
+      // Specific times: 5pm, 10:30 AM, 2:00 PM (only outside existing <b>...</b> tags)
+      let inBold = 0;
+      res = res
+        .split(/(<\/?b>)/gi)
+        .map((seg) => {
+          if (/^<b>$/i.test(seg)) {
+            inBold += 1;
+            return seg;
+          }
+          if (/^<\/b>$/i.test(seg)) {
+            inBold = Math.max(0, inBold - 1);
+            return seg;
+          }
+          if (inBold > 0) return seg;
+          return seg.replace(/\b(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b/gi, '<b>$1</b>');
+        })
+        .join('');
 
       // Calendar dates: Oct 24, October 24th, 2026
       res = res.replace(
@@ -258,8 +282,8 @@ export function cleanFormatText(rawText: string): CleanFormatResult {
       continue;
     }
 
-    // 3. Check if sign-off
-    if (SIGNOFF_REGEX.test(line) || (i >= lines.length - 2 && SIGNOFF_REGEX.test(lines[i]))) {
+    // 3. Check if sign-off (only near the end of the message so a mid-email "Thanks!" doesn't truncate formatting)
+    if (i >= Math.max(1, lines.length - 3) && SIGNOFF_REGEX.test(line)) {
       const remaining = lines.slice(i).map(escapeHtml).join('<br>');
       htmlSections.push(`<p style="margin-top: 18px; margin-bottom: 10px; line-height: 1.6;">${remaining}</p>`);
       break;

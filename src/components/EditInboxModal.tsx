@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useInbox } from '../context/InboxContext';
-import { X, Mail, Palette, Trash2, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { X, Mail, Palette, Trash2, AlertTriangle, ShieldCheck, KeyRound, ChevronDown, CheckCircle2, RefreshCw } from 'lucide-react';
 import { InboxRole } from '../types';
 import { ChannelBadge } from './ChannelBadge';
+import { verifyLiveMailConnection } from '../services/mailApi';
 
 const BADGE_COLORS = [
   '#EF4444', // Red (Gmail)
@@ -25,6 +26,16 @@ export const EditInboxModal: React.FC = () => {
   const [projectId, setProjectId] = useState('');
   const [badgeColor, setBadgeColor] = useState(BADGE_COLORS[0]);
   const [signature, setSignature] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [newAppPassword, setNewAppPassword] = useState('');
+  const [imapHost, setImapHost] = useState('');
+  const [imapPort, setImapPort] = useState(993);
+  const [smtpHost, setSmtpHost] = useState('');
+  const [smtpPort, setSmtpPort] = useState(465);
+  const [zohoRegion, setZohoRegion] = useState<'com' | 'eu' | 'in' | 'com.au' | 'com.cn'>('com');
+  const [syncActionsToProvider, setSyncActionsToProvider] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
 
   useEffect(() => {
@@ -44,11 +55,53 @@ export const EditInboxModal: React.FC = () => {
       setProjectId(editingInbox.projectId);
       setBadgeColor(editingInbox.badgeColor || BADGE_COLORS[0]);
       setSignature(editingInbox.signature || '');
+      setNewAppPassword('');
+      setImapHost(editingInbox.imapHost || '');
+      setImapPort(editingInbox.imapPort || 993);
+      setSmtpHost(editingInbox.smtpHost || '');
+      setSmtpPort(editingInbox.smtpPort || 465);
+      setZohoRegion(editingInbox.zohoRegion || 'com');
+      setSyncActionsToProvider(Boolean(editingInbox.syncActionsToProvider));
+      setShowAdvanced(false);
+      setTestResult(null);
       setIsConfirmingDelete(false);
     }
   }, [editingInbox]);
 
   if (!editingInbox) return null;
+
+  const handleTestConnection = async () => {
+    setIsTesting(true);
+    setTestResult(null);
+    try {
+      const res = await verifyLiveMailConnection({
+        email: email.trim(),
+        inboxId: editingInbox.id,
+        appPassword: newAppPassword.trim(),
+        imapHost: imapHost.trim() || undefined,
+        imapPort,
+        smtpHost: smtpHost.trim() || undefined,
+        smtpPort,
+      });
+      if (res.success || res.smtp?.success) {
+        setTestResult({
+          ok: true,
+          msg: res.imap?.success
+            ? `IMAP & SMTP verified (${res.imap.totalMessages ?? 0} msgs)`
+            : 'SMTP verified!',
+        });
+      } else {
+        setTestResult({
+          ok: false,
+          msg: res.smtp?.message || res.imap?.message || 'Verification failed',
+        });
+      }
+    } catch (err: any) {
+      setTestResult({ ok: false, msg: err?.message || 'Connection test failed' });
+    } finally {
+      setIsTesting(false);
+    }
+  };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,7 +115,12 @@ export const EditInboxModal: React.FC = () => {
       role: finalRole,
       projectId,
       badgeColor,
-      signature: signature.trim() || undefined,
+      signature: signature.trim(),
+      ...(newAppPassword.trim() ? { appPassword: newAppPassword.trim(), hasAppPassword: true } : {}),
+      ...(imapHost.trim() ? { imapHost: imapHost.trim(), imapPort } : {}),
+      ...(smtpHost.trim() ? { smtpHost: smtpHost.trim(), smtpPort } : {}),
+      ...(editingInbox.channel === 'zoho' ? { zohoRegion } : {}),
+      syncActionsToProvider,
     });
 
     setEditingInbox(null);
@@ -241,6 +299,86 @@ export const EditInboxModal: React.FC = () => {
                   />
                 ))}
               </div>
+            </div>
+
+            {/* Expandable Connection & Credentials Editor */}
+            <div className="border-t border-slate-100 dark:border-slate-800 pt-2.5">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300 hover:text-blue-600 cursor-pointer py-1"
+              >
+                <span className="flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Connection, Credentials & Sync</span>
+                </span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
+              </button>
+
+              {showAdvanced && (
+                <div className="mt-2 space-y-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                  <div>
+                    <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Rotate App Password / API Key (leave blank to keep saved)
+                    </label>
+                    <input
+                      type="password"
+                      value={newAppPassword}
+                      onChange={(e) => setNewAppPassword(e.target.value)}
+                      placeholder={editingInbox.hasAppPassword ? '•••••••••••• (saved)' : 'Enter app password or Resend key'}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">IMAP Host</label>
+                      <input
+                        type="text"
+                        value={imapHost}
+                        onChange={(e) => setImapHost(e.target.value)}
+                        placeholder="imap.zoho.com"
+                        className="w-full px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">SMTP Host</label>
+                      <input
+                        type="text"
+                        value={smtpHost}
+                        onChange={(e) => setSmtpHost(e.target.value)}
+                        placeholder="smtp.zoho.com"
+                        className="w-full px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncActionsToProvider}
+                      onChange={(e) => setSyncActionsToProvider(e.target.checked)}
+                      className="rounded text-blue-600"
+                    />
+                    <span>Mirror Trash / Archive / Read actions back to provider</span>
+                  </label>
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isTesting}
+                      onClick={() => void handleTestConnection()}
+                      className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isTesting ? 'animate-spin' : ''}`} />
+                      <span>{isTesting ? 'Testing…' : 'Test Connection'}</span>
+                    </button>
+                    {testResult && (
+                      <span className={`text-[11px] font-semibold flex items-center gap-1 ${testResult.ok ? 'text-emerald-600' : 'text-red-600'}`}>
+                        {testResult.ok && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                        <span className="truncate max-w-[180px]">{testResult.msg}</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">

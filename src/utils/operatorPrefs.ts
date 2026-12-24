@@ -1,4 +1,6 @@
 import { plainTextFromHtml, styleEmailHtml } from './emailFormatting';
+import { escapeHtml } from './composeMedia';
+import { sanitizeEmailHtml } from './trackerBlocking';
 
 export interface SavedReply {
   id: string;
@@ -31,43 +33,80 @@ function writeJson(key: string, value: unknown) {
 
 let snoozeCache: { raw: string | null; map: SnoozeMap } | null = null;
 
-export function getSnoozeMap(): SnoozeMap {
+function readSnoozeMapRef(): SnoozeMap {
   try {
     const raw = localStorage.getItem(SNOOZE_KEY);
     if (!snoozeCache || snoozeCache.raw !== raw) {
       snoozeCache = { raw, map: raw ? (JSON.parse(raw) as SnoozeMap) : {} };
     }
-    return { ...snoozeCache.map };
+    return snoozeCache.map;
   } catch {
     return {};
+  }
+}
+
+export function getSnoozeMap(): SnoozeMap {
+  return { ...readSnoozeMapRef() };
+}
+
+function writeSnoozeMap(map: SnoozeMap) {
+  const raw = JSON.stringify(map);
+  snoozeCache = { raw, map: { ...map } };
+  try {
+    localStorage.setItem(SNOOZE_KEY, raw);
+  } catch {
+    // ignore quota
   }
 }
 
 export function snoozeUntil(threadId: string, untilIso: string) {
   const map = getSnoozeMap();
   map[threadId] = untilIso;
-  writeJson(SNOOZE_KEY, map);
+  writeSnoozeMap(map);
 }
 
 export function clearSnooze(threadId: string) {
   const map = getSnoozeMap();
+  if (!(threadId in map)) return;
   delete map[threadId];
-  writeJson(SNOOZE_KEY, map);
+  writeSnoozeMap(map);
 }
 
-export function getSnoozeUntil(threadId: string): string | undefined {
-  return getSnoozeMap()[threadId];
-}
-
-export function isThreadSnoozed(threadId: string, now = Date.now()): boolean {
-  const until = getSnoozeUntil(threadId);
-  if (!until) return false;
-  const ts = new Date(until).getTime();
-  if (Number.isNaN(ts) || ts <= now) {
-    clearSnooze(threadId);
-    return false;
+export function pruneExpiredSnoozes(now = Date.now()): boolean {
+  const ref = readSnoozeMapRef();
+  let changed = false;
+  const next: SnoozeMap = {};
+  for (const [id, until] of Object.entries(ref)) {
+    const ts = Date.parse(until);
+    if (Number.isFinite(ts) && ts > now) {
+      next[id] = until;
+    } else {
+      changed = true;
+    }
   }
-  return true;
+  if (changed) writeSnoozeMap(next);
+  return changed;
+}
+
+export function hasActiveSnoozes(now = Date.now()): boolean {
+  const ref = readSnoozeMapRef();
+  for (const until of Object.values(ref)) {
+    const ts = Date.parse(until);
+    if (Number.isFinite(ts) && ts > now) return true;
+  }
+  return false;
+}
+
+export function getSnoozeUntil(threadId: string, now = Date.now()): string | undefined {
+  const until = readSnoozeMapRef()[threadId];
+  if (!until) return undefined;
+  const ts = Date.parse(until);
+  return Number.isFinite(ts) && ts > now ? until : undefined;
+}
+
+/** Pure read-only check safe inside React render/useMemo (never writes localStorage during render). */
+export function isThreadSnoozed(threadId: string, now = Date.now()): boolean {
+  return Boolean(getSnoozeUntil(threadId, now));
 }
 
 export function snoozeFor(threadId: string, ms: number) {
@@ -171,7 +210,7 @@ export function getComposeDraft(projectId?: string): ComposerDraft | undefined {
 }
 
 export function saveComposeDraft(draft: ComposerDraft, projectId?: string) {
-  const scopedProjectId = projectId || draft.projectId;
+  const scopedProjectId = projectId && projectId !== 'all' ? projectId : draft.projectId;
   saveDraft(composeDraftKey(scopedProjectId), { ...draft, projectId: scopedProjectId });
 }
 
@@ -247,12 +286,15 @@ export function setNotificationsOptedIn(enabled: boolean) {
   writeJson(NOTIF_KEY, { enabled });
 }
 
+const LIKELY_HTML_TAG_RE = /<(?:p|div|br|ul|ol|li|b|strong|i|em|u|s|a|span|blockquote|h[1-6]|img|table|tr|td|pre|code)\b[^>]*>/i;
+
 export function formatOutboundBody(opts: {
   text: string;
   signature?: string;
   quote?: { name: string; date: string; body: string } | null;
 }): string {
-  const source = /<[a-z][\s\S]*>/i.test(opts.text) ? plainTextFromHtml(opts.text) : opts.text;
+  // Only run plainTextFromHtml when real HTML markup is present so plain-text <email@domain.com> is never stripped
+  const source = LIKELY_HTML_TAG_RE.test(opts.text) ? plainTextFromHtml(opts.text) : opts.text;
   let body = source.trim();
   if (opts.signature?.trim()) {
     body += `\n\n-- \n${opts.signature.trim()}`;
@@ -274,15 +316,17 @@ export function formatOutboundHtml(opts: {
 }): string {
   let content = styleEmailHtml(opts.html?.trim() || '');
   if (opts.signature?.trim()) {
-    const sigHtml = opts.signature.trim().replace(/\n/g, '<br>');
+    const sigHtml = escapeHtml(opts.signature.trim()).replace(/\n/g, '<br>');
     content += `<div class="gmail_signature" style="margin-top: 16px; color: #555;">-- <br>${sigHtml}</div>`;
   }
   if (opts.quote) {
     const quotedContent = opts.quote.bodyHtml
-      ? styleEmailHtml(opts.quote.bodyHtml)
-      : opts.quote.body.replace(/\n/g, '<br>');
+      ? styleEmailHtml(sanitizeEmailHtml(opts.quote.bodyHtml).cleanHtml)
+      : escapeHtml(opts.quote.body || '').replace(/\n/g, '<br>');
+    const safeDate = escapeHtml(opts.quote.date || '');
+    const safeName = escapeHtml(opts.quote.name || '');
     content += `<div class="gmail_quote" style="margin-top: 20px; padding-top: 10px; border-top: 1px solid #e0e0e0;">
-<p style="color: #666; font-size: 12px; margin-bottom: 8px;">On ${opts.quote.date}, ${opts.quote.name} wrote:</p>
+<p style="color: #666; font-size: 12px; margin-bottom: 8px;">On ${safeDate}, ${safeName} wrote:</p>
 <blockquote style="margin: 0 0 0 0.8ex; border-left: 1px #ccc solid; padding-left: 1ex; color: #555;">
 ${quotedContent}
 </blockquote>

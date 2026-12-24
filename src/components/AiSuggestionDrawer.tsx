@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Sparkles,
   X,
@@ -8,6 +8,8 @@ import {
   FileCheck,
   RefreshCw,
 } from 'lucide-react';
+import { sanitizeEmailHtml } from '../utils/trackerBlocking';
+import { plainTextFromHtml } from '../utils/emailFormatting';
 
 export interface AiSuggestionDrawerProps {
   isOpen: boolean;
@@ -34,21 +36,17 @@ export const AiSuggestionDrawer: React.FC<AiSuggestionDrawerProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'suggestion' | 'original'>('suggestion');
   const [isCopied, setIsCopied] = useState(false);
+  const safeFormattedHtml = useMemo(
+    () => (formattedHtml ? sanitizeEmailHtml(formattedHtml).cleanHtml : ''),
+    [formattedHtml]
+  );
 
   if (!isOpen) return null;
 
   const handleCopyClipboard = async () => {
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(
-          formattedHtml
-            .replace(/<li[^>]*>/gi, '• ')
-            .replace(/<\/li>/gi, '\n')
-            .replace(/<\/(p|ul|ol)>/gi, '\n\n')
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<[^>]+>/g, '')
-            .trim()
-        );
+        await navigator.clipboard.writeText(plainTextFromHtml(safeFormattedHtml));
         setIsCopied(true);
         setTimeout(() => setIsCopied(false), 2000);
       }
@@ -142,7 +140,7 @@ export const AiSuggestionDrawer: React.FC<AiSuggestionDrawerProps> = ({
         {activeTab === 'suggestion' ? (
           <div
             className="prose prose-xs max-w-none text-slate-800 font-sans leading-relaxed selection:bg-indigo-100 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:my-2 [&_ul]:space-y-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:my-2 [&_ol]:space-y-1 [&_b]:font-bold [&_b]:text-slate-900 [&_u]:underline [&_u]:decoration-indigo-500 [&_u]:decoration-2 [&_u]:underline-offset-2 [&_p]:mb-2.5"
-            dangerouslySetInnerHTML={{ __html: formattedHtml }}
+            dangerouslySetInnerHTML={{ __html: safeFormattedHtml }}
           />
         ) : (
           <div className="text-slate-600 whitespace-pre-wrap font-sans text-xs bg-slate-50 p-2.5 rounded-lg border border-slate-200">
@@ -177,7 +175,7 @@ export const AiSuggestionDrawer: React.FC<AiSuggestionDrawerProps> = ({
           {/* Core User Request: "if I press copy to main thing, it'll move it into the main email response box or box." */}
           <button
             type="button"
-            onClick={() => onApply(formattedHtml)}
+            onClick={() => onApply(safeFormattedHtml)}
             className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-[#0b57d0] hover:bg-[#0842a0] text-white font-bold text-xs rounded-full shadow-sm transition active:scale-95 cursor-pointer"
           >
             <ArrowLeftToLine className="w-3.5 h-3.5" />

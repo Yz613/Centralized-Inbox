@@ -76,7 +76,7 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
   const [advSubject, setAdvSubject] = useState('');
   const [advWords, setAdvWords] = useState('');
   const [advHasAttachment, setAdvHasAttachment] = useState(false);
-  const [advFolder, setAdvFolder] = useState<'all' | 'inbox' | 'starred' | 'sent' | 'unread' | 'spam' | 'archived'>('all');
+  const [advFolder, setAdvFolder] = useState<'all' | 'inbox' | 'starred' | 'sent' | 'unread' | 'spam' | 'trash' | 'archived'>('all');
 
   const handleExecuteAdvancedSearch = (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -91,6 +91,7 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
     else if (advFolder === 'sent') parts.push('in:sent');
     else if (advFolder === 'unread') parts.push('is:unread');
     else if (advFolder === 'spam') parts.push('in:spam');
+    else if (advFolder === 'trash') parts.push('in:trash');
     else if (advFolder === 'archived') parts.push('in:archive');
 
     const fullQuery = parts.join(' ').trim();
@@ -114,9 +115,14 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
 
   const coverageNeedsAttention = Boolean(
     syncError ||
-    inboxes.some(
-      (i) => i.deliveryError || i.syncError || (i.receivingMode !== 'routing' && !i.lastMailboxSyncAt)
-    )
+    inboxes.some((i) => {
+      const routing = i.receivingMode === 'routing' || i.channel === 'cloudflare';
+      const stale =
+        !routing &&
+        i.hasAppPassword &&
+        (!i.lastMailboxSyncAt || Date.now() - Date.parse(i.lastMailboxSyncAt) > 20 * 60000);
+      return Boolean(i.deliveryError || i.syncError || stale);
+    })
   );
 
   const formatSearchDate = (timestamp: string) => {
@@ -373,6 +379,7 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
                 <option value="unread">Unread</option>
                 <option value="archived">Archive</option>
                 <option value="spam">Spam</option>
+                <option value="trash">Trash</option>
               </select>
             </div>
 
@@ -438,7 +445,7 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
 
   return (
     <>
-    <header className="min-h-14 md:h-16 pt-[env(safe-area-inset-top,0px)] px-2 sm:px-3 md:px-4 bg-[#f6f8fc] flex items-center justify-between gap-2 md:gap-3 shrink-0 select-none z-30 border-b border-slate-200/60 w-full max-w-full overflow-hidden">
+    <header className="relative min-h-14 md:h-16 pt-[env(safe-area-inset-top,0px)] px-2 sm:px-3 md:px-4 bg-[#f6f8fc] flex items-center justify-between gap-2 md:gap-3 shrink-0 select-none z-30 border-b border-slate-200/60 w-full max-w-full">
       {/* MOBILE TOP BAR: Authentic Gmail Mobile Search Pill (< md) */}
       <div className="flex md:hidden items-center w-full min-w-0 relative">
         <div

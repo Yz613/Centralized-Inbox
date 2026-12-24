@@ -34,6 +34,8 @@ export interface InboxAccount {
   syncPending?: boolean;
   lastAttemptAt?: string;
   lastMailboxSyncAt?: string;
+  syncActionsToProvider?: boolean;
+  gmailHistoryId?: string;
 
   // Legacy Zoho fields
   zohoAppPassword?: string;
@@ -113,8 +115,21 @@ export interface Thread {
   spamStatus?: 'suspected' | 'not_spam';
   spamReason?: string;
   spamReviewedAt?: string;
+  trashedAt?: string;
+  snoozedUntil?: string;
   decision?: ClefDecision;
   messages: Message[];
+}
+
+export interface RoutingRule {
+  id: string;
+  matchType: 'sender' | 'domain' | 'subject_contains' | 'recipient_alias';
+  matchValue: string;
+  targetProjectId: string;
+  targetStream?: 'primary' | 'feed' | 'paper_trail' | null;
+  autoArchive?: boolean;
+  hitCount: number;
+  createdAt: string;
 }
 
 export type ClefUrgencyLevel = 'no urgency' | 'low' | 'normal' | 'high' | 'urgent';
@@ -197,7 +212,8 @@ export type ViewFilter =
   | 'waiting'
   | 'sent'
   | 'scheduled'
-  | 'spam';
+  | 'spam'
+  | 'trash';
 
 export type InboxStream = 'all' | 'primary' | 'feed' | 'paper_trail';
 

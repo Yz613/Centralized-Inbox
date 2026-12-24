@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useInbox } from '../context/InboxContext';
 import {
   RotateCw,
+  RotateCcw,
   Archive,
   Trash2,
   Mail,
@@ -26,6 +27,10 @@ import {
 } from 'lucide-react';
 import { InboxStream } from '../types';
 import { ProjectMoveMenu } from './ProjectMoveMenu';
+import { isThreadTrashed } from '../utils/trash';
+import { getSpamStatus } from '../utils/spam';
+import { isThreadSnoozed } from '../utils/operatorPrefs';
+import { threadInMailbox } from '../utils/mergeThreads';
 
 interface InboxHeaderProps {
   onOpenNewMessage?: () => void;
@@ -44,7 +49,7 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
   const {
     projects,
     inboxes,
-    threads,
+    unifiedThreads,
     selectedProjectId,
     setSelectedProjectId,
     selectedInboxId,
@@ -63,6 +68,8 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
     archiveThreads,
     markThreadsRead,
     deleteThreads,
+    emptyTrash,
+    restoreThreads,
     starThreads,
     selectedThreadIds,
     replaceThreadSelection,
@@ -91,8 +98,14 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
   const activeProjectObj = selectedProjectId !== 'all' ? projects.find((p) => p.id === selectedProjectId) : null;
 
   const unreadCount = React.useMemo(() => {
-    return threads.filter((t) => !t.isRead && !t.isArchived).length;
-  }, [threads]);
+    return unifiedThreads.filter((t) => {
+      if (t.isRead || t.isArchived || isThreadTrashed(t)) return false;
+      if (getSpamStatus(t) === 'suspected' || isThreadSnoozed(t.id)) return false;
+      if (selectedProjectId !== 'all' && t.projectId !== selectedProjectId) return false;
+      if (selectedInboxId !== 'all' && !threadInMailbox(t, selectedInboxId)) return false;
+      return true;
+    }).length;
+  }, [unifiedThreads, selectedProjectId, selectedInboxId]);
 
   // View title helper
   const getViewTitle = () => {
@@ -106,6 +119,7 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
       case 'unread': return 'Unread';
       case 'waiting': return 'Waiting';
       case 'spam': return 'Spam';
+      case 'trash': return 'Trash';
       case 'archived': return 'Archive';
       default: return null;
     }
@@ -258,8 +272,8 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
             <RotateCw className={`w-4 h-4 ${isSyncing ? 'animate-spin text-blue-600' : ''}`} />
           </button>
 
-          {/* Projects / Labels Filter Chip (Authentic Gmail label chip) */}
-          <div className="relative ml-1 sm:ml-2">
+          {/* Projects / Labels Filter Chip (Authentic Gmail label chip; hide on small screens during bulk selection) */}
+          <div className={`relative ml-1 sm:ml-2 ${selectedCount > 0 ? 'hidden sm:block' : ''}`}>
             {selectedProjectId === 'all' ? (
               <button
                 type="button"
@@ -378,7 +392,7 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
             const currentInbox = inboxes.find((i) => i.id === selectedInboxId);
             if (!currentInbox) return null;
             return (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 border border-slate-300 text-slate-800 shrink-0 ml-1">
+              <div className={`${selectedCount > 0 ? 'hidden sm:inline-flex' : 'inline-flex'} items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 border border-slate-300 text-slate-800 shrink-0 ml-1`}>
                 <span className="truncate max-w-[120px]">{currentInbox.email}</span>
                 <button
                   type="button"
@@ -401,13 +415,14 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
             onClick={() => {
               if (viewFilter === 'unread') {
                 setViewFilter('all');
+                setActiveStream('primary');
               } else {
                 setViewFilter('unread');
                 setActiveStream('all');
                 setSelectedThreadId(null);
               }
             }}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border transition cursor-pointer shadow-2xs ml-1 ${
+            className={`${selectedCount > 0 ? 'hidden sm:inline-flex' : 'inline-flex'} items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border transition cursor-pointer shadow-2xs ml-1 ${
               viewFilter === 'unread'
                 ? 'bg-[#d3e3fd] text-[#001d35] border-blue-400 font-bold'
                 : 'border-slate-300/80 bg-white hover:bg-slate-100 text-[#444746] hover:text-[#1f1f1f]'
@@ -433,19 +448,31 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
               <span className="text-xs font-bold text-blue-800 bg-blue-100 px-2 py-0.5 rounded-full mr-0.5 shrink-0 whitespace-nowrap">
                 {selectedCount} selected
               </span>
-              <button
-                type="button"
-                onClick={() => archiveThreads(selectedThreadIds)}
-                className="p-1.5 hover:bg-slate-100 rounded-full text-slate-700 hover:text-black transition cursor-pointer shrink-0"
-                title="Archive selected (E)"
-              >
-                <Archive className="w-4 h-4" />
-              </button>
+              {viewFilter === 'trash' ? (
+                <button
+                  type="button"
+                  onClick={() => restoreThreads(selectedThreadIds)}
+                  className="px-2.5 py-1 hover:bg-blue-50 rounded-full text-blue-700 hover:text-blue-900 transition cursor-pointer shrink-0 flex items-center gap-1.5 text-xs font-semibold"
+                  title="Restore selected to Inbox"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Restore</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => archiveThreads(selectedThreadIds)}
+                  className="p-1.5 hover:bg-slate-100 rounded-full text-slate-700 hover:text-black transition cursor-pointer shrink-0"
+                  title="Archive selected (E)"
+                >
+                  <Archive className="w-4 h-4" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => deleteThreads(selectedThreadIds)}
                 className="p-1.5 hover:bg-red-50 rounded-full text-slate-700 hover:text-red-600 transition cursor-pointer shrink-0"
-                title="Delete selected (#)"
+                title={viewFilter === 'trash' ? 'Delete forever (#)' : 'Move to Trash (#)'}
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -633,15 +660,34 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
             ) : viewTitle ? (
               <div className="flex items-center gap-2 min-w-0">
                 {viewFilter === 'spam' && <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />}
+                {viewFilter === 'trash' && <Trash2 className="w-4 h-4 text-slate-600 shrink-0" />}
                 <span className="text-[#1f1f1f] font-bold truncate">{viewTitle}</span>
                 <span className="text-slate-500 font-medium shrink-0">
                   ({filteredThreads.length} conversation{filteredThreads.length === 1 ? '' : 's'})
                 </span>
+                {viewFilter === 'trash' && (
+                  <span className="hidden md:inline text-[11px] text-slate-500 ml-1">
+                    · Auto-deleted after 30 days
+                  </span>
+                )}
               </div>
             ) : null}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
+            {viewFilter === 'trash' && !searchQuery.trim() && filteredThreads.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm(`Permanently delete all ${filteredThreads.length} conversation${filteredThreads.length === 1 ? '' : 's'} in Trash?`)) {
+                    void emptyTrash();
+                  }
+                }}
+                className="text-red-600 hover:text-red-700 hover:underline font-bold cursor-pointer"
+              >
+                Empty Trash now
+              </button>
+            )}
             {searchQuery.trim() ? (
               <button
                 type="button"
@@ -653,7 +699,10 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
             ) : viewTitle && viewFilter !== 'all' ? (
               <button
                 type="button"
-                onClick={() => setViewFilter('all')}
+                onClick={() => {
+                  setViewFilter('all');
+                  setActiveStream('primary');
+                }}
                 className="text-blue-700 hover:underline font-semibold cursor-pointer"
               >
                 Back to Inbox

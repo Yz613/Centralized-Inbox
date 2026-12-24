@@ -22,10 +22,12 @@ function messageText(message: Message): string {
     })[entity.toLowerCase()] || entity)
     .trim();
   const body = message.bodyText?.trim() || htmlText || '[This email has no text body.]';
+  const senderName = message.from?.name || message.from?.address || 'Unknown';
+  const senderAddress = message.from?.address || '';
   return [
-    `From: ${message.from.name} <${message.from.address}>`,
-    `Date: ${message.timestamp}`,
-    `Subject: ${message.subject}`,
+    `From: ${senderAddress ? `${senderName} <${senderAddress}>` : senderName}`,
+    `Date: ${message.timestamp || ''}`,
+    `Subject: ${message.subject || ''}`,
     `Direction: ${message.isOutgoing ? 'Sent' : 'Received'}`,
     '',
     body,
@@ -37,16 +39,37 @@ export function createLocalEmailRequest(
   action: LocalEmailAction,
   message?: Message,
 ): { request: DeviceAIRequest; wasTruncated: boolean } {
-  const source = message ? [message] : [...thread.messages].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  const source = message
+    ? [message]
+    : [...(thread.messages || [])].sort(
+        (a, b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0)
+      );
   const parts = source.map(messageText);
-  const fullText = parts.join('\n\n--- Next email ---\n\n');
+  const separator = '\n\n--- Next email ---\n\n';
+  const fullText = parts.join(separator);
   let input = fullText;
   let wasTruncated = false;
 
   if (fullText.length > MAX_INPUT_CHARACTERS) {
     wasTruncated = true;
-    // The most recent part of a conversation usually carries the pending request.
-    input = `[Earlier content omitted to fit the on-device model.]\n\n${fullText.slice(-MAX_INPUT_CHARACTERS)}`;
+    const latest = parts[parts.length - 1] || '';
+    if (latest.length >= MAX_INPUT_CHARACTERS) {
+      // Preserve both the header/opening and the closing question/request of a very long email
+      const headBudget = Math.floor(MAX_INPUT_CHARACTERS * 0.55);
+      const tailBudget = MAX_INPUT_CHARACTERS - headBudget;
+      input = `${latest.slice(0, headBudget)}\n\n[Earlier content omitted to fit the on-device model.]\n\n${latest.slice(-tailBudget)}`;
+    } else {
+      // Keep as many complete most-recent messages as fit
+      const kept: string[] = [latest];
+      let used = latest.length;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        const nextLen = used + separator.length + parts[i].length;
+        if (nextLen > MAX_INPUT_CHARACTERS) break;
+        kept.unshift(parts[i]);
+        used = nextLen;
+      }
+      input = `[Earlier content omitted to fit the on-device model.]\n\n${kept.join(separator)}`;
+    }
   }
 
   return {

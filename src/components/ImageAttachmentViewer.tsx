@@ -27,7 +27,8 @@ function ImagePreview({ attachment, onClose, navigation }: {
   const imageRef = useRef<HTMLImageElement>(null);
 
   const changeZoom = (factor: number) => setZoom((value) => {
-    const current = value ?? (imageRef.current!.getBoundingClientRect().width / dimensions.width);
+    if (!imageRef.current || dimensions.width <= 0) return value;
+    const current = value ?? (imageRef.current.getBoundingClientRect().width / dimensions.width);
     return factor < 1 ? Math.min(current, Math.max(0.01, current * factor)) : Math.min(4, current * factor);
   });
 
@@ -115,6 +116,12 @@ export function ImageAttachmentViewer({ attachments, initialIndex, onClose }: Im
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
+  const safeIndex = attachments.length > 0 ? Math.max(0, Math.min(index, attachments.length - 1)) : 0;
+
+  useEffect(() => {
+    setIndex((curr) => (attachments.length > 0 ? Math.max(0, Math.min(curr, attachments.length - 1)) : 0));
+  }, [attachments.length]);
+
   useEffect(() => {
     const dialog = dialogRef.current;
     const previouslyFocused = document.activeElement as HTMLElement | null;
@@ -127,6 +134,8 @@ export function ImageAttachmentViewer({ attachments, initialIndex, onClose }: Im
       if (previouslyFocused?.isConnected) previouslyFocused.focus();
     };
   }, []);
+
+  if (attachments.length === 0) return null;
 
   return createPortal(
     <dialog
@@ -144,14 +153,14 @@ export function ImageAttachmentViewer({ attachments, initialIndex, onClose }: Im
       }}
     >
       <ImagePreview
-        key={index}
-        attachment={attachments[index]}
+        key={safeIndex}
+        attachment={attachments[safeIndex]}
         onClose={onClose}
         navigation={attachments.length > 1 ? (
           <div className="flex items-center gap-3">
-            <button type="button" className={controlClass} disabled={index === 0} onClick={() => setIndex((value) => value - 1)} aria-label="Previous image" title="Previous image (←)"><ChevronLeft className="h-5 w-5" /></button>
-            <span className="text-xs text-slate-300" aria-live="polite">{index + 1} / {attachments.length}</span>
-            <button type="button" className={controlClass} disabled={index === attachments.length - 1} onClick={() => setIndex((value) => value + 1)} aria-label="Next image" title="Next image (→)"><ChevronRight className="h-5 w-5" /></button>
+            <button type="button" className={controlClass} disabled={safeIndex === 0} onClick={() => setIndex((value) => Math.max(0, value - 1))} aria-label="Previous image" title="Previous image (←)"><ChevronLeft className="h-5 w-5" /></button>
+            <span className="text-xs text-slate-300" aria-live="polite">{safeIndex + 1} / {attachments.length}</span>
+            <button type="button" className={controlClass} disabled={safeIndex === attachments.length - 1} onClick={() => setIndex((value) => Math.min(attachments.length - 1, value + 1))} aria-label="Next image" title="Next image (→)"><ChevronRight className="h-5 w-5" /></button>
           </div>
         ) : null}
       />

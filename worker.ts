@@ -1,33 +1,57 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import type { D1Database, Fetcher, ExecutionContext, ForwardableEmailMessage } from '@cloudflare/workers-types';
+import type { D1Database, Fetcher, ExecutionContext, ForwardableEmailMessage, R2Bucket } from '@cloudflare/workers-types';
 import { verifyMailConnection, fetchImapThreads, sendSmtpEmail, parseSkipTags, normalizeRecipientList } from './mailService';
 import { cleanFormatText } from './src/utils/cleanFormatter';
 import { GoogleGenAI } from '@google/genai';
 import PostalMime from 'postal-mime';
 import { createHash } from 'node:crypto';
 import { assessSpam } from './src/utils/spam';
-import { saveMailThreads } from './mailStore';
+import { liftInlineImages } from './src/utils/composeMedia';
+import {
+  saveMailThreads,
+  findExistingThreadForReferences,
+  recordDeletedMessageTombstones,
+  purgeExpiredTrash,
+  syncThreadFtsIndex,
+} from './mailStore';
 import { syncMailbox, syncSavedMailboxes } from './mailboxSync';
 import { b64urlToBytes, notifyNewMail } from './pushNotify';
+import {
+  listRoutingRules,
+  upsertRoutingRule,
+  deleteRoutingRule,
+  matchRoutingRule,
+} from './routingRules';
 import {
   triageInboundEmail,
   constructEmailState,
   getCachedClefDecision,
   recordDecisionFeedback,
   generateClefEvaluationReport,
+  loadProjectMatchingContext,
+  clefTagsForDecision,
+  resolveClefProjectRoute,
+  triageStoredThreadsWithClef,
+  backfillUntriagedThreads,
   type WorkersAiBinding,
   type ClefTriageMode,
   type ClefDecision,
 } from './clefDecisionService';
 
+const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+
 type Bindings = {
   DB: D1Database;
   ASSETS: Fetcher;
   AI?: WorkersAiBinding;
+  MAIL_ATTACHMENTS?: R2Bucket;
   CLEF_TRIAGE_MODE?: ClefTriageMode;
   CLEF_MODEL?: string;
+  GEMINI_MODEL?: string;
   GEMINI_API_KEY?: string;
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
   ENVIRONMENT?: string;
   FORWARD_EMAIL?: string;
   FORWARD_EMAIL_BY_DOMAIN?: string;
@@ -48,7 +72,7 @@ type Bindings = {
       cc?: string[];
       bcc?: string[];
       headers?: Record<string, string>;
-      attachments?: { content: string; filename: string; type: string; disposition: 'attachment' }[];
+      attachments?: { content: string; filename: string; type: string; disposition: 'attachment' | 'inline'; contentId?: string }[];
     }): Promise<{ messageId: string }>;
   };
 };
@@ -208,13 +232,31 @@ app.put('/api/projects/:id', async (c) => {
 app.delete('/api/projects/:id', async (c) => {
   try {
     const id = c.req.param('id');
-    // Cascade cleanup: messages, threads, inboxes, and project
-    await c.env.DB.prepare(
-      'DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?)'
-    ).bind(id).run();
-    await c.env.DB.prepare('DELETE FROM threads WHERE project_id = ?').bind(id).run();
-    await c.env.DB.prepare('DELETE FROM inboxes WHERE project_id = ?').bind(id).run();
-    await c.env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id).run();
+    // Atomic cascade cleanup across all project tables
+    const stmts = [
+      c.env.DB.prepare(
+        'DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?)'
+      ).bind(id),
+      c.env.DB.prepare('DELETE FROM threads WHERE project_id = ?').bind(id),
+      c.env.DB.prepare(
+        'DELETE FROM mailbox_sync WHERE inbox_id IN (SELECT id FROM inboxes WHERE project_id = ?)'
+      ).bind(id),
+      c.env.DB.prepare('DELETE FROM inboxes WHERE project_id = ?').bind(id),
+      c.env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
+    ];
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          'DELETE FROM email_decision_feedback WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?)'
+        ).bind(id),
+        c.env.DB.prepare(
+          'DELETE FROM email_decisions WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?)'
+        ).bind(id),
+        ...stmts,
+      ]);
+    } catch {
+      await c.env.DB.batch(stmts);
+    }
     return c.json({ success: true, deletedId: id });
   } catch (err: any) {
     return c.json({ error: 'Failed to delete project', details: err?.message }, 500);
@@ -224,27 +266,56 @@ app.delete('/api/projects/:id', async (c) => {
 // INBOXES CRUD
 app.get('/api/inboxes', async (c) => {
   try {
-    const { results } = await c.env.DB.prepare(
-      `SELECT id, project_id as projectId, name, email, channel, role,
-              badge_color as badgeColor, status, last_synced_at as lastSyncedAt,
-              imap_host as imapHost, imap_port as imapPort,
-              smtp_host as smtpHost, smtp_port as smtpPort,
-              (app_password IS NOT NULL AND app_password != '') as hasAppPassword,
-              auth_type as authType,
-              zoho_region as zohoRegion, receiving_mode as receivingMode,
-              last_received_at as lastReceivedAt, delivery_error as deliveryError,
-              (SELECT error FROM mailbox_sync WHERE inbox_id = inboxes.id) as syncError,
-              (SELECT pending FROM mailbox_sync WHERE inbox_id = inboxes.id) as syncPending,
-              (SELECT last_attempt_at FROM mailbox_sync WHERE inbox_id = inboxes.id) as lastAttemptAt,
-              (SELECT last_success_at FROM mailbox_sync WHERE inbox_id = inboxes.id) as lastMailboxSyncAt
-       FROM inboxes ORDER BY created_at ASC`
-    ).all();
+    let results: any[] = [];
+    try {
+      const extended = await c.env.DB.prepare(
+        `SELECT inboxes.id, inboxes.project_id as projectId, inboxes.name, inboxes.email, inboxes.channel, inboxes.role,
+                inboxes.badge_color as badgeColor, inboxes.status, inboxes.last_synced_at as lastSyncedAt,
+                inboxes.imap_host as imapHost, inboxes.imap_port as imapPort,
+                inboxes.smtp_host as smtpHost, inboxes.smtp_port as smtpPort,
+                (inboxes.app_password IS NOT NULL AND inboxes.app_password != '') as hasAppPassword,
+                inboxes.auth_type as authType,
+                inboxes.zoho_region as zohoRegion, inboxes.receiving_mode as receivingMode,
+                inboxes.last_received_at as lastReceivedAt, inboxes.delivery_error as deliveryError,
+                inboxes.signature as signature,
+                inboxes.gmail_history_id as gmailHistoryId,
+                inboxes.sync_actions_to_provider as syncActionsToProvider,
+                ms.error as syncError,
+                ms.pending as syncPending,
+                ms.last_attempt_at as lastAttemptAt,
+                ms.last_success_at as lastMailboxSyncAt
+         FROM inboxes
+         LEFT JOIN mailbox_sync ms ON ms.inbox_id = inboxes.id
+         ORDER BY inboxes.created_at ASC`
+      ).all();
+      results = extended.results || [];
+    } catch {
+      const legacy = await c.env.DB.prepare(
+        `SELECT inboxes.id, inboxes.project_id as projectId, inboxes.name, inboxes.email, inboxes.channel, inboxes.role,
+                inboxes.badge_color as badgeColor, inboxes.status, inboxes.last_synced_at as lastSyncedAt,
+                inboxes.imap_host as imapHost, inboxes.imap_port as imapPort,
+                inboxes.smtp_host as smtpHost, inboxes.smtp_port as smtpPort,
+                (inboxes.app_password IS NOT NULL AND inboxes.app_password != '') as hasAppPassword,
+                inboxes.auth_type as authType,
+                inboxes.zoho_region as zohoRegion, inboxes.receiving_mode as receivingMode,
+                inboxes.last_received_at as lastReceivedAt, inboxes.delivery_error as deliveryError,
+                ms.error as syncError,
+                ms.pending as syncPending,
+                ms.last_attempt_at as lastAttemptAt,
+                ms.last_success_at as lastMailboxSyncAt
+         FROM inboxes
+         LEFT JOIN mailbox_sync ms ON ms.inbox_id = inboxes.id
+         ORDER BY inboxes.created_at ASC`
+      ).all();
+      results = legacy.results || [];
+    }
 
-    const inboxes = (results || []).map((i: any) => ({
+    const inboxes = results.map((i: any) => ({
       ...i,
       appPassword: undefined,
       unreadCount: 0,
       hasAppPassword: Boolean(i.hasAppPassword),
+      syncActionsToProvider: Boolean(i.syncActionsToProvider),
       isLiveConnected: Boolean(i.lastSyncedAt || i.lastReceivedAt),
       errorDetail: i.deliveryError || i.syncError || undefined,
       zohoAppPassword: undefined,
@@ -298,7 +369,10 @@ app.post('/api/inboxes', async (c) => {
 app.delete('/api/inboxes/:id', async (c) => {
   try {
     const id = c.req.param('id');
-    await c.env.DB.prepare('DELETE FROM inboxes WHERE id = ?').bind(id).run();
+    await c.env.DB.batch([
+      c.env.DB.prepare('DELETE FROM mailbox_sync WHERE inbox_id = ?').bind(id),
+      c.env.DB.prepare('DELETE FROM inboxes WHERE id = ?').bind(id),
+    ]);
     return c.json({ success: true });
   } catch (err: any) {
     return c.json({ error: 'Failed to delete inbox', details: err?.message }, 500);
@@ -309,17 +383,88 @@ app.put('/api/inboxes/:id', async (c) => {
   try {
     const id = c.req.param('id');
     const b = await c.req.json();
-    await c.env.DB.prepare(
-      `UPDATE inboxes SET
-        name = COALESCE(?, name),
-        email = COALESCE(?, email),
-        role = COALESCE(?, role),
-        badge_color = COALESCE(?, badge_color),
-        project_id = COALESCE(?, project_id)
-       WHERE id = ?`
-    )
-      .bind(b.name ?? null, b.email ?? null, b.role ?? null, b.badgeColor ?? null, b.projectId ?? null, id)
-      .run();
+    const nextPassword =
+      typeof b.appPassword === 'string' && b.appPassword.trim()
+        ? b.appPassword.trim()
+        : typeof b.zohoAppPassword === 'string' && b.zohoAppPassword.trim()
+        ? b.zohoAppPassword.trim()
+        : null;
+    const hasSignatureField = 'signature' in b;
+    const nextSignature = hasSignatureField ? (b.signature ? String(b.signature) : null) : undefined;
+    const syncFlag = typeof b.syncActionsToProvider === 'boolean' ? (b.syncActionsToProvider ? 1 : 0) : null;
+
+    try {
+      await c.env.DB.prepare(
+        `UPDATE inboxes SET
+          name = COALESCE(?, name),
+          email = COALESCE(?, email),
+          role = COALESCE(?, role),
+          badge_color = COALESCE(?, badge_color),
+          project_id = COALESCE(?, project_id),
+          imap_host = COALESCE(?, imap_host),
+          imap_port = COALESCE(?, imap_port),
+          smtp_host = COALESCE(?, smtp_host),
+          smtp_port = COALESCE(?, smtp_port),
+          zoho_region = COALESCE(?, zoho_region),
+          receiving_mode = COALESCE(?, receiving_mode),
+          app_password = COALESCE(?, app_password),
+          signature = CASE WHEN ? = 1 THEN ? ELSE signature END,
+          sync_actions_to_provider = COALESCE(?, sync_actions_to_provider)
+         WHERE id = ?`
+      )
+        .bind(
+          b.name ?? null,
+          b.email ?? null,
+          b.role ?? null,
+          b.badgeColor ?? null,
+          b.projectId ?? null,
+          b.imapHost ?? null,
+          b.imapPort ?? null,
+          b.smtpHost ?? null,
+          b.smtpPort ?? null,
+          b.zohoRegion ?? null,
+          b.receivingMode ?? null,
+          nextPassword,
+          hasSignatureField ? 1 : 0,
+          nextSignature ?? null,
+          syncFlag,
+          id
+        )
+        .run();
+    } catch {
+      await c.env.DB.prepare(
+        `UPDATE inboxes SET
+          name = COALESCE(?, name),
+          email = COALESCE(?, email),
+          role = COALESCE(?, role),
+          badge_color = COALESCE(?, badge_color),
+          project_id = COALESCE(?, project_id),
+          imap_host = COALESCE(?, imap_host),
+          imap_port = COALESCE(?, imap_port),
+          smtp_host = COALESCE(?, smtp_host),
+          smtp_port = COALESCE(?, smtp_port),
+          zoho_region = COALESCE(?, zoho_region),
+          receiving_mode = COALESCE(?, receiving_mode),
+          app_password = COALESCE(?, app_password)
+         WHERE id = ?`
+      )
+        .bind(
+          b.name ?? null,
+          b.email ?? null,
+          b.role ?? null,
+          b.badgeColor ?? null,
+          b.projectId ?? null,
+          b.imapHost ?? null,
+          b.imapPort ?? null,
+          b.smtpHost ?? null,
+          b.smtpPort ?? null,
+          b.zohoRegion ?? null,
+          b.receivingMode ?? null,
+          nextPassword,
+          id
+        )
+        .run();
+    }
     return c.json({ success: true });
   } catch (err: any) {
     return c.json({ error: 'Failed to update inbox', details: err?.message }, 500);
@@ -355,7 +500,16 @@ app.get('/api/threads', async (c) => {
     const limit = Math.min(Math.max(Number(c.req.query('limit')) || 50, 1), 100);
     const cursor = c.req.query('cursor');
     if (cursor) {
-      const [timestamp, id] = JSON.parse(cursor);
+      let parsedCursor: unknown;
+      try {
+        parsedCursor = JSON.parse(cursor);
+      } catch {
+        return c.json({ error: 'Invalid pagination cursor' }, 400);
+      }
+      if (!Array.isArray(parsedCursor) || parsedCursor.length !== 2) {
+        return c.json({ error: 'Invalid pagination cursor' }, 400);
+      }
+      const [timestamp, id] = parsedCursor;
       query += ' AND (last_message_timestamp < ? OR (last_message_timestamp = ? AND id < ?))';
       params.push(timestamp, timestamp, id);
     }
@@ -372,16 +526,29 @@ app.get('/api/threads', async (c) => {
     const hasMore = results.length > limit;
     const page = results.slice(0, limit);
     const threadIds = page.map((t: any) => t.id);
-    const msgRows = await readDb.prepare(`SELECT * FROM messages WHERE thread_id IN (${page.map(() => '?').join(',')}) ORDER BY timestamp ASC`)
-      .bind(...threadIds).all<any>();
 
+    // Chunk IN (...) queries at <= 80 params to stay safely under Cloudflare D1's 100-parameter limit
+    const messagesByThread = new Map<string, any[]>();
     const decisionMap = new Map<string, any>();
-    if (threadIds.length > 0) {
+    const IN_CHUNK = 80;
+
+    for (let i = 0; i < threadIds.length; i += IN_CHUNK) {
+      const chunk = threadIds.slice(i, i + IN_CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      const msgRows = await readDb
+        .prepare(`SELECT * FROM messages WHERE thread_id IN (${placeholders}) ORDER BY timestamp ASC`)
+        .bind(...chunk)
+        .all<any>();
+      for (const m of msgRows.results || []) {
+        const list = messagesByThread.get(m.thread_id) || [];
+        list.push(m);
+        messagesByThread.set(m.thread_id, list);
+      }
+
       try {
-        const placeholders = threadIds.map(() => '?').join(',');
         const decRows = await readDb
           .prepare(`SELECT * FROM email_decisions WHERE thread_id IN (${placeholders}) ORDER BY created_at DESC`)
-          .bind(...threadIds)
+          .bind(...chunk)
           .all<any>();
         for (const row of decRows.results || []) {
           if (!decisionMap.has(row.thread_id)) {
@@ -405,7 +572,7 @@ app.get('/api/threads', async (c) => {
     }
 
     const threadsWithMessages = (page as any[]).map((t) => {
-        const messages = (msgRows.results || []).filter((m:any) => m.thread_id === t.id).map((m: any) => ({
+        const messages = (messagesByThread.get(t.id) || []).map((m: any) => ({
           id: m.id,
           threadId: m.thread_id,
           inboxId: m.inbox_id,
@@ -445,6 +612,8 @@ app.get('/api/threads', async (c) => {
           spamStatus: t.spam_status || undefined,
           spamReason: t.spam_reason || undefined,
           spamReviewedAt: t.spam_reviewed_at || undefined,
+          trashedAt: t.trashed_at || undefined,
+          snoozedUntil: t.snoozed_until || undefined,
           decision: decisionMap.get(t.id) || undefined,
           messages,
         };
@@ -466,37 +635,397 @@ app.get('/api/mail/revision', async (c) => {
 
 // Thread Flag Updates in D1
 app.post('/api/threads/:id/read', async (c) => {
-  const id = c.req.param('id');
-  const { isRead } = await c.req.json();
-  await c.env.DB.prepare('UPDATE threads SET is_read = ?, updated_at = ? WHERE id = ?')
-    .bind(isRead ? 1 : 0, new Date().toISOString(), id)
-    .run();
-  return c.json({ success: true });
+  try {
+    const id = c.req.param('id');
+    const { isRead } = await c.req.json();
+    await c.env.DB.prepare('UPDATE threads SET is_read = ?, updated_at = ? WHERE id = ?')
+      .bind(isRead ? 1 : 0, new Date().toISOString(), id)
+      .run();
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to update read state', details: err?.message }, 500);
+  }
 });
 
 app.post('/api/threads/:id/star', async (c) => {
-  const id = c.req.param('id');
-  const { isStarred } = await c.req.json();
-  await c.env.DB.prepare('UPDATE threads SET is_starred = ?, updated_at = ? WHERE id = ?')
-    .bind(isStarred ? 1 : 0, new Date().toISOString(), id)
-    .run();
-  return c.json({ success: true });
+  try {
+    const id = c.req.param('id');
+    const { isStarred } = await c.req.json();
+    await c.env.DB.prepare('UPDATE threads SET is_starred = ?, updated_at = ? WHERE id = ?')
+      .bind(isStarred ? 1 : 0, new Date().toISOString(), id)
+      .run();
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to update star state', details: err?.message }, 500);
+  }
 });
 
 app.post('/api/threads/:id/archive', async (c) => {
-  const id = c.req.param('id');
-  const { isArchived } = await c.req.json();
-  await c.env.DB.prepare('UPDATE threads SET is_archived = ?, updated_at = ? WHERE id = ?')
-    .bind(isArchived ? 1 : 0, new Date().toISOString(), id)
-    .run();
-  return c.json({ success: true });
+  try {
+    const id = c.req.param('id');
+    const { isArchived } = await c.req.json();
+    await c.env.DB.prepare('UPDATE threads SET is_archived = ?, updated_at = ? WHERE id = ?')
+      .bind(isArchived ? 1 : 0, new Date().toISOString(), id)
+      .run();
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to update archive state', details: err?.message }, 500);
+  }
+});
+
+// Full-text server search (FTS5 with LIKE fallback)
+app.get('/api/threads/search', async (c) => {
+  try {
+    const q = (c.req.query('q') || '').trim();
+    if (!q) return c.json({ threadIds: [] });
+    const limit = Math.min(Math.max(Number(c.req.query('limit')) || 100, 1), 200);
+    const readDb = c.env.DB.withSession?.('first-primary') ?? c.env.DB;
+    // Escape FTS5 syntax characters and perform prefix search per token
+    const tokens = q
+      .split(/\s+/)
+      .map((t) => t.replace(/["'*:^()\-]/g, '').trim())
+      .filter(Boolean);
+    if (tokens.length > 0) {
+      const ftsQuery = tokens.map((t) => `"${t}"*`).join(' ');
+      try {
+        const { results } = await readDb
+          .prepare(
+            `SELECT t.id
+             FROM threads_fts f
+             JOIN threads t ON t.id = f.thread_id
+             WHERE threads_fts MATCH ?
+             ORDER BY t.last_message_timestamp DESC
+             LIMIT ?`
+          )
+          .bind(ftsQuery, limit)
+          .all<{ id: string }>();
+        if (results && results.length > 0) {
+          return c.json({ threadIds: results.map((r) => r.id), engine: 'fts5' });
+        }
+      } catch {
+        // Fallback to LIKE below if FTS5 table isn't populated or available
+      }
+    }
+    const like = `%${q.toLowerCase()}%`;
+    const { results } = await readDb
+      .prepare(
+        `SELECT DISTINCT t.id
+         FROM threads t
+         LEFT JOIN messages m ON m.thread_id = t.id
+         WHERE LOWER(t.subject) LIKE ? OR LOWER(t.snippet) LIKE ? OR LOWER(t.participants_json) LIKE ? OR LOWER(m.body_text) LIKE ?
+         ORDER BY t.last_message_timestamp DESC
+         LIMIT ?`
+      )
+      .bind(like, like, like, like, limit)
+      .all<{ id: string }>();
+    return c.json({ threadIds: (results || []).map((r) => r.id), engine: 'like' });
+  } catch (err: any) {
+    return c.json({ error: 'Search failed', details: err?.message }, 500);
+  }
+});
+
+// Server-synced snooze per thread
+app.post('/api/threads/:id/snooze', async (c) => {
+  try {
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const snoozedUntil = body?.snoozedUntil ? String(body.snoozedUntil) : null;
+    const now = new Date().toISOString();
+    try {
+      await c.env.DB.prepare('UPDATE threads SET snoozed_until = ?, updated_at = ? WHERE id = ?')
+        .bind(snoozedUntil, now, id)
+        .run();
+    } catch {
+      // Pre-0010 DB graceful no-op
+    }
+    return c.json({ success: true, snoozedUntil });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to update snooze', details: err?.message }, 500);
+  }
+});
+
+app.post('/api/threads/:id/trash', async (c) => {
+  try {
+    const id = c.req.param('id');
+    const body = await c.req.json();
+    const isTrashed = Boolean(body?.isTrashed);
+    const keepArchived = body?.restoreArchived === true;
+    const row = await c.env.DB.prepare('SELECT tags_json FROM threads WHERE id = ?')
+      .bind(id)
+      .first<{ tags_json: string | null }>();
+    if (!row) return c.json({ error: 'Conversation not found.' }, 404);
+    let currentTags: string[] = [];
+    try {
+      const parsed = JSON.parse(row.tags_json || '[]');
+      if (Array.isArray(parsed)) currentTags = parsed.map(String);
+    } catch {}
+    const cleaned = currentTags.filter((tag) => tag.toUpperCase() !== 'TRASH');
+    const nextTags = isTrashed ? [...cleaned, 'TRASH'] : cleaned;
+    const now = new Date().toISOString();
+    const trashedAt = isTrashed ? now : null;
+    try {
+      await c.env.DB.prepare(
+        `UPDATE threads SET
+          tags_json = ?,
+          trashed_at = ?,
+          is_archived = CASE WHEN ? = 0 AND ? = 0 THEN 0 ELSE is_archived END,
+          updated_at = ?
+         WHERE id = ?`
+      )
+        .bind(JSON.stringify(nextTags), trashedAt, isTrashed ? 1 : 0, keepArchived ? 1 : 0, now, id)
+        .run();
+    } catch {
+      await c.env.DB.prepare(
+        `UPDATE threads SET
+          tags_json = ?,
+          is_archived = CASE WHEN ? = 0 AND ? = 0 THEN 0 ELSE is_archived END,
+          updated_at = ?
+         WHERE id = ?`
+      )
+        .bind(JSON.stringify(nextTags), isTrashed ? 1 : 0, keepArchived ? 1 : 0, now, id)
+        .run();
+    }
+    return c.json({ success: true, isTrashed, trashedAt, tags: nextTags });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to update trash state', details: err?.message }, 500);
+  }
+});
+
+// Atomic Empty Trash endpoint (records tombstones so deleted mail never resurrects)
+app.delete('/api/trash', async (c) => {
+  try {
+    const projectId = c.req.query('projectId');
+    const inboxId = c.req.query('inboxId');
+    let sql = 'SELECT id, tags_json FROM threads WHERE 1=1';
+    const params: any[] = [];
+    if (projectId && projectId !== 'all') {
+      sql += ' AND project_id = ?';
+      params.push(projectId);
+    }
+    if (inboxId && inboxId !== 'all') {
+      sql += ' AND inbox_id = ?';
+      params.push(inboxId);
+    }
+    const stmt = c.env.DB.prepare(sql);
+    const { results } = await (params.length ? stmt.bind(...params) : stmt).all<any>();
+    const trashedIds = (results || [])
+      .filter((row: any) => {
+        try {
+          const tags = JSON.parse(row.tags_json || '[]');
+          return Array.isArray(tags) && tags.some((t: any) => String(t).toUpperCase() === 'TRASH');
+        } catch {
+          return false;
+        }
+      })
+      .map((row: any) => row.id);
+
+    if (trashedIds.length === 0) return c.json({ success: true, deletedCount: 0 });
+    await recordDeletedMessageTombstones(c.env.DB, trashedIds);
+    for (let i = 0; i < trashedIds.length; i += 40) {
+      const chunk = trashedIds.slice(i, i + 40);
+      const placeholders = chunk.map(() => '?').join(',');
+      const core = [
+        c.env.DB.prepare(`DELETE FROM messages WHERE thread_id IN (${placeholders})`).bind(...chunk),
+        c.env.DB.prepare(`DELETE FROM threads WHERE id IN (${placeholders})`).bind(...chunk),
+      ];
+      try {
+        await c.env.DB.batch([
+          c.env.DB.prepare(`DELETE FROM email_decision_feedback WHERE thread_id IN (${placeholders})`).bind(...chunk),
+          c.env.DB.prepare(`DELETE FROM email_decisions WHERE thread_id IN (${placeholders})`).bind(...chunk),
+          ...core,
+        ]);
+      } catch {
+        await c.env.DB.batch(core);
+      }
+      await c.env.DB.prepare(`DELETE FROM threads_fts WHERE thread_id IN (${placeholders})`).bind(...chunk).run().catch(() => {});
+    }
+    return c.json({ success: true, deletedCount: trashedIds.length });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to empty trash', details: err?.message }, 500);
+  }
 });
 
 app.delete('/api/threads/:id', async (c) => {
-  const id = c.req.param('id');
-  await c.env.DB.prepare('DELETE FROM threads WHERE id = ?').bind(id).run();
-  await c.env.DB.prepare('DELETE FROM messages WHERE thread_id = ?').bind(id).run();
-  return c.json({ success: true });
+  try {
+    const id = c.req.param('id');
+    await recordDeletedMessageTombstones(c.env.DB, [id]);
+    const core = [
+      c.env.DB.prepare('DELETE FROM messages WHERE thread_id = ?').bind(id),
+      c.env.DB.prepare('DELETE FROM threads WHERE id = ?').bind(id),
+    ];
+    try {
+      await c.env.DB.batch([
+        c.env.DB.prepare('DELETE FROM email_decision_feedback WHERE thread_id = ?').bind(id),
+        c.env.DB.prepare('DELETE FROM email_decisions WHERE thread_id = ?').bind(id),
+        ...core,
+      ]);
+    } catch {
+      await c.env.DB.batch(core);
+    }
+    await c.env.DB.prepare('DELETE FROM threads_fts WHERE thread_id = ?').bind(id).run().catch(() => {});
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ error: 'Failed to delete thread', details: err?.message }, 500);
+  }
+});
+
+// DETERMINISTIC ROUTING RULES CRUD
+app.get('/api/routing-rules', async (c) => {
+  const rules = await listRoutingRules(c.env.DB);
+  return c.json({ rules });
+});
+
+app.post('/api/routing-rules', async (c) => {
+  try {
+    const body = await c.req.json();
+    const rule = await upsertRoutingRule(c.env.DB, {
+      matchType: body.matchType,
+      matchValue: body.matchValue,
+      targetProjectId: body.targetProjectId,
+      targetStream: body.targetStream ?? null,
+      autoArchive: Boolean(body.autoArchive),
+    });
+
+    // Optional retroactive move for existing threads matching this sender or domain
+    let movedThreadIds: string[] = [];
+    if (body.applyRetroactively && (rule.matchType === 'sender' || rule.matchType === 'domain')) {
+      const pattern = rule.matchType === 'sender' ? `%${rule.matchValue}%` : `%@${rule.matchValue}%`;
+      const { results } = await c.env.DB.prepare(
+        `SELECT DISTINCT t.id
+         FROM threads t
+         JOIN messages m ON m.thread_id = t.id AND m.is_outgoing = 0
+         WHERE t.project_id != ? AND LOWER(m.from_json) LIKE ?
+         LIMIT 100`
+      )
+        .bind(rule.targetProjectId, pattern)
+        .all<{ id: string }>();
+      movedThreadIds = (results || []).map((r) => r.id);
+      const now = new Date().toISOString();
+      for (let i = 0; i < movedThreadIds.length; i += 40) {
+        const chunk = movedThreadIds.slice(i, i + 40);
+        const placeholders = chunk.map(() => '?').join(',');
+        await c.env.DB.batch([
+          c.env.DB.prepare(`UPDATE threads SET project_id = ?, updated_at = ? WHERE id IN (${placeholders})`).bind(
+            rule.targetProjectId,
+            now,
+            ...chunk
+          ),
+          c.env.DB.prepare(`UPDATE messages SET project_id = ? WHERE thread_id IN (${placeholders})`).bind(
+            rule.targetProjectId,
+            ...chunk
+          ),
+        ]);
+      }
+    }
+
+    return c.json({ success: true, rule, movedThreadIds });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Failed to save routing rule' }, 400);
+  }
+});
+
+app.delete('/api/routing-rules/:id', async (c) => {
+  try {
+    await deleteRoutingRule(c.env.DB, c.req.param('id'));
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Failed to delete routing rule' }, 500);
+  }
+});
+
+// SERVER-SIDE SCHEDULED SEND (D1 + CRON)
+app.get('/api/scheduled', async (c) => {
+  try {
+    const { results } = await c.env.DB.prepare(
+      `SELECT id, send_at, kind, status, subject, to_label, preview, payload_json, attempts, last_error, attempt_at
+       FROM scheduled_messages
+       WHERE status != 'sent'
+       ORDER BY send_at ASC`
+    ).all<any>();
+    const items = (results || []).map((row: any) => {
+      let payload: any = {};
+      try {
+        payload = JSON.parse(row.payload_json || '{}');
+      } catch {}
+      return {
+        id: row.id,
+        sendAt: row.send_at,
+        kind: row.kind,
+        subject: row.subject || '',
+        toLabel: row.to_label || '',
+        preview: row.preview || '',
+        attempts: Number(row.attempts) || 0,
+        error: row.last_error || undefined,
+        attemptAt: row.attempt_at || undefined,
+        ...(row.kind === 'reply' ? { reply: payload } : { message: payload }),
+      };
+    });
+    return c.json({ items });
+  } catch {
+    return c.json({ items: [] });
+  }
+});
+
+app.post('/api/scheduled', async (c) => {
+  try {
+    const item = await c.req.json();
+    const id = item.id || `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const payload = item.kind === 'reply' ? item.reply : item.message;
+    if (!item.sendAt || !payload) return c.json({ error: 'Missing scheduled sendAt or payload.' }, 400);
+    await c.env.DB.prepare(
+      `INSERT OR REPLACE INTO scheduled_messages
+       (id, send_at, kind, status, subject, to_label, preview, payload_json, attempts, last_error, attempt_at, created_at)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, 0, NULL, NULL, ?)`
+    )
+      .bind(
+        id,
+        String(item.sendAt),
+        item.kind === 'reply' ? 'reply' : 'new',
+        item.subject || '',
+        item.toLabel || '',
+        item.preview || '',
+        JSON.stringify(payload),
+        new Date().toISOString()
+      )
+      .run();
+    return c.json({ success: true, id });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Failed to schedule message' }, 500);
+  }
+});
+
+app.delete('/api/scheduled/:id', async (c) => {
+  try {
+    await c.env.DB.prepare('DELETE FROM scheduled_messages WHERE id = ?').bind(c.req.param('id')).run();
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Failed to cancel scheduled message' }, 500);
+  }
+});
+
+// R2 ATTACHMENT SERVING (Authenticated)
+app.get('/api/attachments/:key{.+}', async (c) => {
+  if (!c.env.MAIL_ATTACHMENTS) {
+    return c.json({ error: 'R2 attachment storage is not configured.' }, 404);
+  }
+  const key = decodeURIComponent(c.req.param('key'));
+  if (!key.startsWith('attachments/') || key.includes('..')) {
+    return c.json({ error: 'Invalid attachment key.' }, 400);
+  }
+  const obj = await c.env.MAIL_ATTACHMENTS.get(key);
+  if (!obj) return c.json({ error: 'Attachment not found.' }, 404);
+  const headers = new Headers();
+  headers.set('Content-Type', obj.httpMetadata?.contentType || 'application/octet-stream');
+  headers.set('Cache-Control', 'private, max-age=86400');
+  const filename = (obj.customMetadata?.filename || 'attachment').replace(/[\r\n"]/g, '');
+  headers.set('Content-Disposition', `inline; filename="${filename}"`);
+  return new Response(obj.body as any, { status: 200, headers });
+});
+
+// SERVER-SIDE MULTI-ACCOUNT GOOGLE OAUTH STATUS
+app.get('/api/oauth/google/status', (c) => {
+  const configured = Boolean(c.env.GOOGLE_OAUTH_CLIENT_ID && c.env.GOOGLE_OAUTH_CLIENT_SECRET);
+  return c.json({ configured });
 });
 
 app.post('/api/threads/:id/spam-review', async (c) => {
@@ -594,13 +1123,34 @@ app.post('/api/threads', async (c) => {
 // REAL MAIL API ENDPOINTS WITH D1 PERSISTENCE
 app.post('/api/mail/verify', async (c) => {
   try {
-    const { email, password, appPassword, imapHost, imapPort, smtpHost, smtpPort } = await c.req.json();
-    const pwd = password || appPassword;
+    const body = await c.req.json();
+    let { email, password, appPassword, imapHost, imapPort, smtpHost, smtpPort, inboxId } = body;
+    let pwd = password || appPassword;
+
+    // Allow verifying an existing stored inbox by inboxId without sending the password back to the browser
+    if (!pwd && (inboxId || email)) {
+      const row = inboxId
+        ? await c.env.DB.prepare('SELECT email, app_password, imap_host, imap_port, smtp_host, smtp_port FROM inboxes WHERE id = ?')
+            .bind(inboxId)
+            .first<any>()
+        : await c.env.DB.prepare('SELECT email, app_password, imap_host, imap_port, smtp_host, smtp_port FROM inboxes WHERE LOWER(email) = LOWER(?)')
+            .bind(String(email))
+            .first<any>();
+      if (row?.app_password) {
+        email = email || row.email;
+        pwd = row.app_password;
+        imapHost = imapHost || row.imap_host;
+        imapPort = imapPort || row.imap_port;
+        smtpHost = smtpHost || row.smtp_host;
+        smtpPort = smtpPort || row.smtp_port;
+      }
+    }
+
     if (!email || !pwd) {
       return c.json({ success: false, message: 'Email and App Password are required' }, 400);
     }
 
-    const isZoho = email.toLowerCase().includes('zoho') || (imapHost && imapHost.includes('zoho'));
+    const isZoho = String(email).toLowerCase().includes('zoho') || (imapHost && String(imapHost).toLowerCase().includes('zoho'));
     const defaultImap = isZoho ? 'imap.zoho.com' : 'imap.gmail.com';
     const defaultSmtp = isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com';
 
@@ -625,6 +1175,10 @@ app.post('/api/mail/fetch', async (c) => {
   if (!inbox?.app_password) return c.json({ success: false, message: 'Save an App Password for this mailbox before syncing.' }, 400);
   const result = await syncMailbox(c.env.DB, inbox, parseSkipTags(c.env.WARMUP_FILTER_TAGS));
   await notifyNewMail(c.env, result.inserted, 'recent');
+  if (result.inserted.length > 0 && c.env.AI) {
+    const task = triageStoredThreadsWithClef({ env: c.env, alerts: result.inserted, maxThreads: 5 });
+    try { c.executionCtx.waitUntil(task); } catch { void task; }
+  }
   const { inserted: _inserted, ...publicResult } = result;
   // A deferred result means we did not contact the mail server (still backing off from a stored failure), so it is not a gateway error.
   const status = result.success || ('deferred' in result && result.deferred) ? 200 : 502;
@@ -636,8 +1190,20 @@ app.post('/api/import/batch', async (c) => {
   try {
     const { threads, notify } = await c.req.json();
     if (!Array.isArray(threads)) return c.json({ error: 'threads must be an array' }, 400);
-    const inserted = await saveMailThreads(c.env.DB, threads);
+    const inserted = await saveMailThreads(c.env.DB, threads, undefined, { r2: c.env.MAIL_ATTACHMENTS });
     if (notify !== false) await notifyNewMail(c.env, inserted, 'recent');
+    if (inserted.length > 0 && c.env.AI) {
+      // Triage only recent imported mail in the background so historical archive imports stay fast
+      const recentCutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
+      const recentAlerts = inserted.filter((a) => {
+        const ts = Date.parse(a.timestamp);
+        return Number.isFinite(ts) && ts >= recentCutoff;
+      });
+      if (recentAlerts.length > 0) {
+        const task = triageStoredThreadsWithClef({ env: c.env, alerts: recentAlerts, maxThreads: 5 });
+        try { c.executionCtx.waitUntil(task); } catch { void task; }
+      }
+    }
     return c.json({ success:true,threadsImported:threads.length,messagesImported:threads.reduce((n,t) => n + t.messages.length,0) });
   } catch (error:any) {
     return c.json({ success:false,error:error?.message || 'Mail persistence failed' },500);
@@ -696,12 +1262,24 @@ app.post('/api/mail/send', async (c) => {
     let host = smtpHost;
     let port = Number(smtpPort) || 465;
 
-    // If password not passed in payload, look up from stored inboxes in D1
-    if (!pwd && email) {
+    // If password not passed in payload, look up from stored inboxes in D1 (case-insensitive, with inboxId fallback)
+    if (!pwd && (email || inboxId)) {
       try {
-        const inboxRow = await c.env.DB.prepare(
-          'SELECT app_password, smtp_host, smtp_port FROM inboxes WHERE email = ? AND app_password IS NOT NULL'
-        ).bind(email).first();
+        const inboxRow =
+          (email
+            ? await c.env.DB.prepare(
+                'SELECT app_password, smtp_host, smtp_port FROM inboxes WHERE LOWER(email) = LOWER(?) AND app_password IS NOT NULL'
+              )
+                .bind(String(email))
+                .first<any>()
+            : null) ||
+          (inboxId && !String(inboxId).startsWith('sent-to-')
+            ? await c.env.DB.prepare(
+                'SELECT app_password, smtp_host, smtp_port FROM inboxes WHERE id = ? AND app_password IS NOT NULL'
+              )
+                .bind(String(inboxId))
+                .first<any>()
+            : null);
         if (inboxRow && inboxRow.app_password) {
           pwd = inboxRow.app_password as string;
           host = host || (inboxRow.smtp_host as string) || 'smtp.zoho.com';
@@ -726,9 +1304,17 @@ app.post('/api/mail/send', async (c) => {
     let sendResult: any = { success: true, messageId: `msg-out-${Date.now()}` };
 
     if (!pwd) {
-      const routingInbox = await c.env.DB.prepare(
+      const normalizedFrom = String(email).trim().toLowerCase();
+      const fromDomain = normalizedFrom.includes('@') ? normalizedFrom.split('@')[1] : '';
+      let routingInbox = await c.env.DB.prepare(
         'SELECT id, channel FROM inboxes WHERE LOWER(email) = ?'
-      ).bind(String(email).toLowerCase()).first<any>();
+      ).bind(normalizedFrom).first<any>();
+      // Allow sending from synthetic catch-all aliases on a domain already connected to Cloudflare Direct
+      if (!routingInbox && fromDomain) {
+        routingInbox = await c.env.DB.prepare(
+          "SELECT id, channel FROM inboxes WHERE channel = 'cloudflare' AND LOWER(email) LIKE ? LIMIT 1"
+        ).bind(`%@${fromDomain}`).first<any>();
+      }
       if (routingInbox?.channel !== 'cloudflare') {
         return c.json({
           success: false,
@@ -741,13 +1327,15 @@ app.post('/api/mail/send', async (c) => {
       const headers: Record<string, string> = {};
       if (inReplyTo) headers['In-Reply-To'] = String(inReplyTo);
       if (references) headers.References = Array.isArray(references) ? references.filter(Boolean).join(' ') : String(references);
-      const files = (Array.isArray(attachments) ? attachments : [])
+      const lifted = liftInlineImages(html, Array.isArray(attachments) ? attachments : []);
+      const files = lifted.files
         .filter((file: any) => file?.contentBase64)
         .map((file: any) => ({
           content: String(file.contentBase64).replace(/\s+/g, ''),
           filename: String(file.name || file.filename || 'attachment').replace(/[\r\n"]/g, ''),
           type: file.type || 'application/octet-stream',
-          disposition: 'attachment' as const,
+          disposition: (file.inline && file.contentId ? 'inline' : 'attachment') as 'attachment' | 'inline',
+          ...(file.inline && file.contentId ? { contentId: String(file.contentId) } : {}),
         }));
       try {
         const sent = await c.env.EMAIL.send({
@@ -757,7 +1345,7 @@ app.post('/api/mail/send', async (c) => {
           ...(bccList.length ? { bcc: bccList } : {}),
           subject: subject || 'No Subject',
           text: text || body || '',
-          ...(html ? { html } : {}),
+          ...(lifted.html ? { html: lifted.html } : {}),
           ...(Object.keys(headers).length ? { headers } : {}),
           ...(files.length ? { attachments: files } : {}),
         });
@@ -774,11 +1362,13 @@ app.post('/api/mail/send', async (c) => {
         const headers: Record<string, string> = {};
         if (inReplyTo) headers['In-Reply-To'] = String(inReplyTo);
         if (references) headers.References = Array.isArray(references) ? references.filter(Boolean).join(' ') : String(references);
-        const files = (Array.isArray(attachments) ? attachments : [])
+        const lifted = liftInlineImages(html, Array.isArray(attachments) ? attachments : []);
+        const files = lifted.files
           .filter((file: any) => file?.contentBase64)
           .map((file: any) => ({
             content: String(file.contentBase64).replace(/\s+/g, ''),
             filename: String(file.name || file.filename || 'attachment').replace(/[\r\n"]/g, ''),
+            ...(file.inline && file.contentId ? { content_id: String(file.contentId) } : {}),
           }));
         try {
           const resendRes = await fetch('https://api.resend.com/emails', {
@@ -794,7 +1384,7 @@ app.post('/api/mail/send', async (c) => {
               ...(bccList.length ? { bcc: bccList } : {}),
               subject: subject || 'No Subject',
               text: text || body || '',
-              ...(html ? { html } : {}),
+              ...(lifted.html ? { html: lifted.html } : {}),
               ...(Object.keys(headers).length ? { headers } : {}),
               ...(files.length ? { attachments: files } : {}),
             }),
@@ -808,7 +1398,7 @@ app.post('/api/mail/send', async (c) => {
           return c.json({ success: false, message: resendErr?.message || 'Failed to send email via Resend' }, 502);
         }
       } else {
-        const isZoho = email.toLowerCase().includes('zoho') || (host && host.includes('zoho'));
+        const isZoho = email.toLowerCase().includes('zoho') || (host && String(host).toLowerCase().includes('zoho'));
         host = host || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com');
         port = port || 465;
 
@@ -842,11 +1432,12 @@ app.post('/api/mail/send', async (c) => {
     const sentMsgId = `msg-out-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const msgText = text || body || '';
     const toObjects = toList.map((addr: string) => ({ name: addr.split('@')[0], address: addr }));
+    const emailLower = String(email).toLowerCase();
 
     let targetProjId = projectId;
     let targetInboxId = inboxId;
     let targetRole = 'general';
-    let targetChannel = email.includes('zoho') ? 'zoho' : email.includes('gmail') ? 'gmail' : 'cloudflare';
+    let targetChannel = emailLower.includes('zoho') ? 'zoho' : emailLower.includes('gmail') ? 'gmail' : 'cloudflare';
 
     if (targetInboxId) {
       try {
@@ -866,24 +1457,56 @@ app.post('/api/mail/send', async (c) => {
       } catch {}
     }
 
-    let activeThreadId = threadId;
-    if (activeThreadId) {
+    let activeThreadId = threadId || `thread-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const existingThread = await c.env.DB.prepare('SELECT id, participants_json, tags_json FROM threads WHERE id = ?')
+      .bind(activeThreadId)
+      .first<{ id: string; participants_json: string | null; tags_json: string | null }>()
+      .catch(() => null);
+
+    const snippetText = msgText.length > 80 ? `You: ${msgText.slice(0, 80)}...` : `You: ${msgText}`;
+
+    if (existingThread) {
       try {
+        // Merge any new recipients into participants_json and strip TRASH tag when replying
+        let mergedParticipantsJson = existingThread.participants_json || '[]';
+        try {
+          const parsedP = JSON.parse(existingThread.participants_json || '[]');
+          const list = Array.isArray(parsedP) ? [...parsedP] : [];
+          const seen = new Set(list.map((p: any) => String(p?.address || '').toLowerCase()).filter(Boolean));
+          for (const person of [{ name: senderName || 'You', address: email }, ...toObjects]) {
+            const key = person.address.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              list.push(person);
+            }
+          }
+          mergedParticipantsJson = JSON.stringify(list);
+        } catch {}
+
+        let cleanedTagsJson = existingThread.tags_json || '[]';
+        try {
+          const parsedT = JSON.parse(existingThread.tags_json || '[]');
+          if (Array.isArray(parsedT)) {
+            cleanedTagsJson = JSON.stringify(parsedT.filter((tag: any) => String(tag).toUpperCase() !== 'TRASH'));
+          }
+        } catch {}
+
         await c.env.DB.prepare(
           `UPDATE threads SET
             snippet = ?,
+            participants_json = ?,
+            tags_json = ?,
             last_message_timestamp = ?,
             message_count = message_count + 1,
             is_read = 1,
             updated_at = ?
            WHERE id = ?`
-        ).bind(`You: ${msgText.slice(0, 80)}...`, now, now, activeThreadId).run();
+        ).bind(snippetText, mergedParticipantsJson, cleanedTagsJson, now, now, activeThreadId).run();
         await recordDecisionFeedback(c.env.DB, { threadId: activeThreadId, eventType: 'user_replied' });
       } catch (dbErr) {
         console.warn('Failed to update thread in D1:', dbErr);
       }
     } else {
-      activeThreadId = `thread-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       try {
         await c.env.DB.prepare(
           `INSERT INTO threads
@@ -896,7 +1519,7 @@ app.post('/api/mail/send', async (c) => {
           targetChannel,
           targetRole,
           subject || 'No Subject',
-          `You: ${msgText.slice(0, 80)}...`,
+          snippetText,
           JSON.stringify([
             { name: senderName || 'You', address: email },
             ...toObjects,
@@ -909,6 +1532,31 @@ app.post('/api/mail/send', async (c) => {
       } catch (dbErr) {
         console.warn('Failed to insert thread in D1:', dbErr);
       }
+    }
+
+    // Store sent attachment metadata (and base64 if safely within D1 size limits)
+    let storedAttachmentsJson: string | null = null;
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      let budget = 700_000;
+      const safeAtts = attachments.map((att: any) => {
+        const b64 = typeof att?.contentBase64 === 'string' ? att.contentBase64 : undefined;
+        if (b64 && b64.length <= 450_000 && b64.length <= budget) {
+          budget -= b64.length;
+          return {
+            name: att.name || att.filename || 'attachment',
+            size: att.size || `${Math.max(1, Math.round((b64.length * 3) / 4 / 1024))} KB`,
+            type: att.type || 'application/octet-stream',
+            contentBase64: b64,
+          };
+        }
+        return {
+          name: att.name || att.filename || 'attachment',
+          size: att.size || '',
+          type: att.type || 'application/octet-stream',
+          ...(b64 ? { oversized: true } : {}),
+        };
+      });
+      storedAttachmentsJson = JSON.stringify(safeAtts);
     }
 
     try {
@@ -934,7 +1582,7 @@ app.post('/api/mail/send', async (c) => {
         sendResult.messageId || sentMsgId,
         inReplyTo || null,
         references ? JSON.stringify(references) : null,
-        null,
+        storedAttachmentsJson,
         now
       ).run();
     } catch (dbErr) {
@@ -993,43 +1641,6 @@ app.post('/api/messages', async (c) => {
     const now = new Date().toISOString();
     const msgTime = timestamp || now;
 
-    // Check if thread exists
-    const thread = await c.env.DB.prepare('SELECT * FROM threads WHERE id = ?').bind(threadId).first();
-    if (!thread) {
-      await c.env.DB.prepare(
-        `INSERT INTO threads
-         (id, project_id, inbox_id, channel, inbox_role, subject, snippet, participants_json, last_message_timestamp, message_count, is_read, is_starred, is_archived, tags_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 0, ?, ?, ?)`
-      ).bind(
-        threadId,
-        projectId,
-        inboxId,
-        channel || 'cloudflare',
-        inboxRole || 'general',
-        subject || 'No Subject',
-        `${isOutgoing ? 'You: ' : ''}${(bodyText || '').slice(0, 80)}...`,
-        JSON.stringify([from || {}, ...(to || [])]),
-        msgTime,
-        JSON.stringify([isOutgoing ? 'SENT' : 'INBOX']),
-        now,
-        now
-      ).run();
-    } else {
-      await c.env.DB.prepare(
-        `UPDATE threads SET
-          snippet = ?,
-          last_message_timestamp = ?,
-          message_count = message_count + 1,
-          updated_at = ?
-         WHERE id = ?`
-      ).bind(
-        `${isOutgoing ? 'You: ' : ''}${(bodyText || '').slice(0, 80)}...`,
-        msgTime,
-        now,
-        threadId
-      ).run();
-    }
-
     await c.env.DB.prepare(
       `INSERT OR REPLACE INTO messages
        (id, thread_id, inbox_id, project_id, channel, inbox_role, from_json, to_json, cc_json, bcc_json, subject, body_text, body_html, timestamp, is_outgoing, message_id, in_reply_to, references_json, attachments_json, created_at)
@@ -1056,6 +1667,40 @@ app.post('/api/messages', async (c) => {
       attachments ? JSON.stringify(attachments) : null,
       now
     ).run();
+
+    // Check if thread exists; compute exact message_count and MAX timestamp so retries never double-count
+    const thread = await c.env.DB.prepare('SELECT id FROM threads WHERE id = ?').bind(threadId).first();
+    const snippetBody = (bodyText || '').length > 80 ? `${(bodyText || '').slice(0, 80)}...` : (bodyText || '');
+    const snippetLine = `${isOutgoing ? 'You: ' : ''}${snippetBody}`;
+    if (!thread) {
+      await c.env.DB.prepare(
+        `INSERT INTO threads
+         (id, project_id, inbox_id, channel, inbox_role, subject, snippet, participants_json, last_message_timestamp, message_count, is_read, is_starred, is_archived, tags_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 0, ?, ?, ?)`
+      ).bind(
+        threadId,
+        projectId,
+        inboxId,
+        channel || 'cloudflare',
+        inboxRole || 'general',
+        subject || 'No Subject',
+        snippetLine,
+        JSON.stringify([from || {}, ...(to || [])]),
+        msgTime,
+        JSON.stringify([isOutgoing ? 'SENT' : 'INBOX']),
+        now,
+        now
+      ).run();
+    } else {
+      await c.env.DB.prepare(
+        `UPDATE threads SET
+          snippet = CASE WHEN last_message_timestamp <= ? THEN ? ELSE snippet END,
+          last_message_timestamp = MAX(last_message_timestamp, ?),
+          message_count = (SELECT COUNT(*) FROM messages WHERE thread_id = ?),
+          updated_at = ?
+         WHERE id = ?`
+      ).bind(msgTime, snippetLine, msgTime, threadId, now, threadId).run();
+    }
 
     return c.json({ success: true, id: msgId });
   } catch (err: any) {
@@ -1121,29 +1766,26 @@ app.post('/api/clef/triage', async (c) => {
       role: thread.inbox_role,
       channel: thread.channel,
     };
-    const projRows = await c.env.DB.prepare('SELECT id, name, description FROM projects').all<any>();
-    const availableProjects = (projRows.results || []).map((p: any) => ({
-      id: p.id,
-      name: p.name,
-      description: p.description,
-    }));
+    const from = JSON.parse(msg.from_json || '{}');
+    const to = JSON.parse(msg.to_json || '[]');
+    const cc = msg.cc_json ? JSON.parse(msg.cc_json) : undefined;
+    const { availableProjects, learnedProjectHint } = await loadProjectMatchingContext(c.env.DB, from?.address);
     const currentProject = availableProjects.find((p) => p.id === thread.project_id) || {
       id: thread.project_id,
       name: thread.project_id,
     };
-
-    const from = JSON.parse(msg.from_json || '{}');
-    const to = JSON.parse(msg.to_json || '[]');
 
     const emailState = constructEmailState({
       subject: msg.subject || thread.subject,
       bodyText: msg.body_text || '',
       from,
       to,
+      cc,
       currentProject,
       currentInbox: inbox,
       availableProjects,
       senderKnown: true,
+      learnedProjectHint,
     });
 
     const decision = await triageInboundEmail({
@@ -1266,7 +1908,7 @@ Format your output as strict JSON:
 }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
       contents: prompt,
       config: { responseMimeType: 'application/json' },
     });
@@ -1348,7 +1990,7 @@ Return JSON in this format:
 }`;
 
     const response = await ai.models.generateContent({
-      model: c.env.CLEF_MODEL || 'gemini-2.5-flash',
+      model: c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -1460,7 +2102,7 @@ Output strict JSON:
 }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: c.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
       contents: prompt,
       config: { responseMimeType: 'application/json' },
     });
@@ -1504,43 +2146,73 @@ export async function processInboundEmail(rawEmailStream: any, envelopeFrom: str
     const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
     const identity = parsed.messageId || digest(typeof raw === 'string' ? raw : new Uint8Array(raw));
     const references = typeof parsed.references === 'string' ? parsed.references.match(/<[^>]+>/g) || [] : [];
-    const threadId = `inbound-thread-${digest(`${inbox.id}:${references[0] || parsed.inReplyTo || identity}`)}`;
+    const fallbackThreadId = `inbound-thread-${digest(`${inbox.id}:${references[0] || parsed.inReplyTo || identity}`)}`;
     const id = `inbound-msg-${digest(`${inbox.id}:${identity}`)}`;
+    // Resolve existing thread BEFORE Clef triage so replies to outbound/moved threads reuse the real threadId & history
+    const existingThreadMatch = await findExistingThreadForReferences(
+      env.DB,
+      inbox.id,
+      [id, parsed.messageId, parsed.inReplyTo, ...references].filter(Boolean) as string[]
+    );
+    const threadId = existingThreadMatch?.threadId || fallbackThreadId;
+    const baseProjectId = existingThreadMatch?.projectId || inbox.project_id;
     const parsedDate = parsed.date ? Date.parse(parsed.date) : NaN;
     const timestamp = Number.isFinite(parsedDate) ? new Date(parsedDate).toISOString() : now;
     const body = parsed.text || (parsed.html || '').replace(/<[^>]+>/g, ' ');
-    const message = { id,threadId,inboxId:inbox.id,projectId:inbox.project_id,channel:inbox.channel,inboxRole:inbox.role,
+    const message = { id,threadId,inboxId:inbox.id,projectId:baseProjectId,channel:inbox.channel,inboxRole:inbox.role,
       from,to,cc:parsed.cc?.map((x:any) => x.address),subject:parsed.subject || '(No Subject)',bodyText:body,
       bodyHtml:parsed.html,timestamp,isOutgoing:false,messageId:parsed.messageId,inReplyTo:parsed.inReplyTo,references,
       attachments:(parsed.attachments || []).map((att:any) => ({ name:att.filename || 'attachment',
         size:`${att.content?.byteLength || 0} B`,type:att.mimeType,contentBase64:Buffer.from(att.content).toString('base64') })) };
 
-    // --- CLOUDFLARE CLEF-FLASH TRIAGE ---
+    // --- DETERMINISTIC ROUTING RULES (<1ms, pre-AI) ---
     let clefDecision: ClefDecision | null = null;
-    let threadProjectId = inbox.project_id;
+    let threadProjectId = baseProjectId;
+    let ruleAutoArchive = false;
     const tags = ['INBOUND'];
+    let matchedDeterministicRule = false;
 
+    if (!existingThreadMatch) {
+      const rule = await matchRoutingRule(env.DB, {
+        senderAddress: from.address,
+        recipientAddress: recipient,
+        subject: message.subject,
+      });
+      if (rule) {
+        threadProjectId = rule.targetProjectId;
+        matchedDeterministicRule = true;
+        if (rule.targetStream) {
+          tags.push(
+            rule.targetStream === 'feed'
+              ? 'STREAM_FEED'
+              : rule.targetStream === 'paper_trail'
+              ? 'STREAM_PAPER_TRAIL'
+              : 'STREAM_PRIMARY'
+          );
+        }
+        if (rule.autoArchive) ruleAutoArchive = true;
+      }
+    }
+
+    // --- CLOUDFLARE CLEF-FLASH TRIAGE ---
     try {
-      const projRows = await env.DB.prepare('SELECT id, name, description FROM projects').all<any>();
-      const availableProjects = (projRows.results || []).map((p: any) => ({
-        id: p.id,
-        name: p.name,
-        description: p.description,
-      }));
-      const currentProject = availableProjects.find((p) => p.id === inbox.project_id) || {
-        id: inbox.project_id,
-        name: inbox.project_id,
+      const { availableProjects, learnedProjectHint } = await loadProjectMatchingContext(env.DB, from.address);
+      const currentProject = availableProjects.find((p) => p.id === baseProjectId) || {
+        id: baseProjectId,
+        name: baseProjectId,
       };
 
-      let senderKnown = false;
-      try {
-        const historySender = await env.DB.prepare(
-          "SELECT 1 FROM messages WHERE LOWER(json_extract(from_json, '$.address')) = ? LIMIT 1"
-        )
-          .bind(from.address.toLowerCase())
-          .first<any>();
-        senderKnown = Boolean(historySender);
-      } catch {}
+      let senderKnown = Boolean(learnedProjectHint);
+      if (!senderKnown) {
+        try {
+          const historySender = await env.DB.prepare(
+            "SELECT 1 FROM messages WHERE LOWER(json_extract(from_json, '$.address')) = ? LIMIT 1"
+          )
+            .bind(from.address.toLowerCase())
+            .first<any>();
+          senderKnown = Boolean(historySender);
+        } catch {}
+      }
 
       let threadHistory: { from: string; bodyText: string; timestamp: string; isOutgoing: boolean }[] = [];
       try {
@@ -1562,6 +2234,7 @@ export async function processInboundEmail(rawEmailStream: any, envelopeFrom: str
         bodyText: message.bodyText,
         from,
         to,
+        cc: message.cc,
         currentProject,
         currentInbox: {
           id: inbox.id,
@@ -1572,6 +2245,7 @@ export async function processInboundEmail(rawEmailStream: any, envelopeFrom: str
         },
         availableProjects,
         senderKnown,
+        learnedProjectHint,
         threadHistory,
       });
 
@@ -1584,38 +2258,52 @@ export async function processInboundEmail(rawEmailStream: any, envelopeFrom: str
 
       const mode = env.CLEF_TRIAGE_MODE || 'primary';
       if (mode === 'primary' && clefDecision) {
-        const choices = clefDecision.selectedChoices;
-        const probs = clefDecision.probabilityDistributions;
-
-        // Apply project classification only when probability exceeds conservative threshold
-        if (
-          choices.project_route &&
-          choices.project_route !== 'uncertain' &&
-          (probs.project_route?.confidence ?? 0) >= 0.85 &&
-          availableProjects.some((p) => p.id === choices.project_route)
-        ) {
-          threadProjectId = choices.project_route;
+        // Never move an already-existing thread or override an explicit user routing rule
+        if (!existingThreadMatch && !matchedDeterministicRule) {
+          threadProjectId = resolveClefProjectRoute({
+            decision: clefDecision,
+            mode,
+            currentProjectId: baseProjectId,
+            availableProjects,
+            learnedProjectHint,
+          });
         }
-
-        if (choices.needs_reply) tags.push('CLEF_NEEDS_REPLY');
-        if (choices.urgency === 'urgent' || choices.urgency === 'high') tags.push('CLEF_URGENT');
-        if (choices.contains_action_item) tags.push('CLEF_ACTION_ITEM');
-        if (choices.human_attention) tags.push('CLEF_ATTENTION');
-        if (choices.likely_newsletter) tags.push('CLEF_NEWSLETTER');
-        if (choices.likely_automated_notification) tags.push('CLEF_AUTOMATED');
-        if (choices.category) tags.push(`CLEF_CAT:${choices.category}`);
+        tags.push(...clefTagsForDecision(clefDecision, mode));
       }
     } catch (clefErr: any) {
       console.error('[Clef] Inbound triage failed, proceeding without AI classification:', clefErr?.message || clefErr);
       clefDecision = null;
     }
 
-    const inserted = await saveMailThreads(env.DB, [{ id:threadId,projectId:threadProjectId,inboxId:inbox.id,channel:inbox.channel,inboxRole:inbox.role,
-      subject:message.subject,snippet:body.slice(0,100),participants:[from,...to],lastMessageTimestamp:timestamp,messageCount:1,
-      isRead:false,isStarred:false,isArchived:false,tags,messages:[message],
-      clefDecision: clefDecision || undefined,
-      ...assessSpam({ headers:parsed.headers,subject:parsed.subject }) }],
-      env.DB.prepare("UPDATE inboxes SET last_received_at = ?, receiving_mode = 'routing' WHERE id = ?").bind(now,inbox.id));
+    // Keep message.projectId strictly aligned with threadProjectId
+    message.projectId = threadProjectId;
+
+    const inserted = await saveMailThreads(
+      env.DB,
+      [
+        {
+          id: threadId,
+          projectId: threadProjectId,
+          inboxId: inbox.id,
+          channel: inbox.channel,
+          inboxRole: inbox.role,
+          subject: message.subject,
+          snippet: body.slice(0, 100),
+          participants: [from, ...to],
+          lastMessageTimestamp: timestamp,
+          messageCount: 1,
+          isRead: false,
+          isStarred: false,
+          isArchived: ruleAutoArchive,
+          tags,
+          messages: [message],
+          clefDecision: clefDecision || undefined,
+          ...assessSpam({ headers: parsed.headers, subject: parsed.subject }),
+        },
+      ],
+      env.DB.prepare("UPDATE inboxes SET last_received_at = ?, receiving_mode = 'routing' WHERE id = ?").bind(now, inbox.id),
+      { r2: env.MAIL_ATTACHMENTS }
+    );
     await notifyNewMail(env, inserted, 'live');
     return { success:true,threadId,messageId:id,decision:clefDecision };
   } catch (error:any) {
@@ -1776,8 +2464,120 @@ async function authGuard(request: Request, env: Bindings): Promise<Response | nu
   if (url.pathname === '/api/push/public-key' && request.method === 'GET') return null;
   const token = getCookie(request);
   if (token && (await verifySession(env.SESSION_SECRET, token))) return null;
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+    return new Response(JSON.stringify({ error: 'Your session expired. Sign in again.' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    });
+  }
   const next = encodeURIComponent(url.pathname + url.search);
   return Response.redirect(`${url.origin}/login?next=${next}`, 302);
+}
+
+/** Dispatch due server-side scheduled emails stored in D1 (works even when the browser is closed). */
+export async function dispatchDueScheduledMessages(env: Bindings, limit = 5): Promise<number> {
+  const now = new Date().toISOString();
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT id, kind, payload_json, attempts
+       FROM scheduled_messages
+       WHERE status = 'pending' AND send_at <= ? AND attempts < 5
+       ORDER BY send_at ASC
+       LIMIT ?`
+    )
+      .bind(now, limit)
+      .all<any>();
+
+    let sentCount = 0;
+    for (const row of results || []) {
+      const nextAttempts = (Number(row.attempts) || 0) + 1;
+      await env.DB.prepare('UPDATE scheduled_messages SET attempts = ?, attempt_at = ? WHERE id = ?')
+        .bind(nextAttempts, now, row.id)
+        .run();
+
+      let payload: any = null;
+      try {
+        payload = JSON.parse(row.payload_json || '{}');
+      } catch {}
+      if (!payload) continue;
+
+      // Resolve inbox email & SMTP config from D1
+      const fromInboxId = payload.fromInboxId || '';
+      const inbox = fromInboxId
+        ? await env.DB.prepare('SELECT * FROM inboxes WHERE id = ?').bind(fromInboxId).first<any>()
+        : null;
+      const fromEmail =
+        inbox?.email ||
+        (typeof fromInboxId === 'string' && fromInboxId.startsWith('sent-to-')
+          ? fromInboxId.replace(/^sent-to-/, '')
+          : '');
+      if (!fromEmail) {
+        await env.DB.prepare(
+          "UPDATE scheduled_messages SET status = ?, last_error = ? WHERE id = ?"
+        )
+          .bind(nextAttempts >= 5 ? 'failed' : 'pending', 'Sender mailbox not found.', row.id)
+          .run();
+        continue;
+      }
+
+      const sendBody =
+        row.kind === 'reply'
+          ? {
+              email: fromEmail,
+              inboxId: inbox?.id || fromInboxId,
+              projectId: inbox?.project_id,
+              threadId: payload.threadId,
+              to: payload.to,
+              cc: payload.cc,
+              bcc: payload.bcc,
+              subject: payload.subject,
+              body: payload.text || '',
+              html: payload.html,
+              senderName: inbox?.name,
+              attachments: payload.attachments,
+            }
+          : {
+              email: fromEmail,
+              inboxId: inbox?.id || fromInboxId,
+              projectId: payload.projectId || inbox?.project_id,
+              to: payload.toAddress,
+              cc: payload.cc,
+              bcc: payload.bcc,
+              subject: payload.subject,
+              body: payload.body || '',
+              html: payload.html,
+              senderName: inbox?.name,
+              attachments: payload.attachments,
+            };
+
+      try {
+        const internalReq = new Request('https://internal/api/mail/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sendBody),
+        });
+        const res = await app.fetch(internalReq, env);
+        const data: any = await res.json().catch(() => ({}));
+        if (res.ok && data?.success) {
+          await env.DB.prepare("UPDATE scheduled_messages SET status = 'sent', last_error = NULL WHERE id = ?")
+            .bind(row.id)
+            .run();
+          sentCount += 1;
+        } else {
+          await env.DB.prepare('UPDATE scheduled_messages SET status = ?, last_error = ? WHERE id = ?')
+            .bind(nextAttempts >= 5 ? 'failed' : 'pending', data?.message || data?.error || 'Send failed', row.id)
+            .run();
+        }
+      } catch (err: any) {
+        await env.DB.prepare('UPDATE scheduled_messages SET status = ?, last_error = ? WHERE id = ?')
+          .bind(nextAttempts >= 5 ? 'failed' : 'pending', err?.message || 'Send failed', row.id)
+          .run();
+      }
+    }
+    return sentCount;
+  } catch {
+    return 0;
+  }
 }
 
 // Export both HTTP fetch handler and Cloudflare Email Worker handler
@@ -1801,14 +2601,28 @@ export default {
   },
   async scheduled(_event: unknown, env: Bindings, ctx: ExecutionContext) {
     const runs = await syncSavedMailboxes(env.DB, parseSkipTags(env.WARMUP_FILTER_TAGS));
-    ctx.waitUntil(notifyNewMail(env, runs.flatMap((run) => run.inserted), 'recent'));
+    const inserted = runs.flatMap((run) => run.inserted);
+    ctx.waitUntil(notifyNewMail(env, inserted, 'recent'));
+    ctx.waitUntil(purgeExpiredTrash(env.DB, 30));
+    ctx.waitUntil(dispatchDueScheduledMessages(env, 5));
+    if (env.AI) {
+      if (inserted.length > 0) {
+        ctx.waitUntil(triageStoredThreadsWithClef({ env, alerts: inserted, maxThreads: 8 }));
+      } else {
+        ctx.waitUntil(backfillUntriagedThreads(env, 6));
+      }
+    }
   },
   async email(message: ForwardableEmailMessage, env: Bindings, _ctx: ExecutionContext) {
     const result = await processInboundEmail(message.raw, message.from, message.to, env);
-    const recipient = message.to.toLowerCase();
+    const recipient = message.to.trim().toLowerCase();
     let forwardError: string | null = null;
     try {
-      const overrides = JSON.parse(env.FORWARD_EMAIL_BY_DOMAIN || '{}');
+      const rawOverrides = JSON.parse(env.FORWARD_EMAIL_BY_DOMAIN || '{}');
+      const overrides: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawOverrides || {})) {
+        if (typeof v === 'string') overrides[k.trim().toLowerCase()] = v;
+      }
       const forwardTarget = overrides[recipient.split('@')[1]] || env.FORWARD_EMAIL;
       if (forwardTarget && forwardTarget.toLowerCase() !== recipient) {
         await message.forward(forwardTarget, new Headers({ 'X-ProjectInbox-Recipient': recipient }) as any);

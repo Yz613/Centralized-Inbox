@@ -15,7 +15,8 @@ const currentDirname: string = path.dirname(currentFilename);
 const app = express();
 const PORT = 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
+const DEFAULT_GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-helium';
 
 // Lazy-initialized Gemini client
 let aiClient: GoogleGenAI | null = null;
@@ -48,8 +49,11 @@ app.get('/api/push/public-key', (_req, res) => {
   res.json({ configured: false });
 });
 
+let localUpdatedAt = new Date().toISOString();
+const touchLocalRevision = () => { localUpdatedAt = new Date().toISOString(); };
+
 app.get('/api/mail/revision', (_req, res) => {
-  res.json({ revision: 'local' });
+  res.json({ revision: `${localThreads.length}:${localUpdatedAt}` });
 });
 
 app.post('/api/push/subscribe', (_req, res) => {
@@ -144,6 +148,13 @@ app.delete('/api/projects/:id', (req, res) => {
   if (idx >= 0) {
     localProjects.splice(idx, 1);
   }
+  for (let i = localInboxes.length - 1; i >= 0; i--) {
+    if (localInboxes[i].projectId === id) localInboxes.splice(i, 1);
+  }
+  for (let i = localThreads.length - 1; i >= 0; i--) {
+    if (localThreads[i].projectId === id) localThreads.splice(i, 1);
+  }
+  touchLocalRevision();
   res.json({ success: true, deletedId: id });
 });
 
@@ -205,20 +216,49 @@ app.post('/api/threads', (req, res) => {
 
 app.post('/api/threads/:id/read', (req, res) => {
   const t = localThreads.find((x) => x.id === req.params.id);
-  if (t) t.isRead = Boolean(req.body.isRead);
+  if (t) { t.isRead = Boolean(req.body.isRead); touchLocalRevision(); }
   res.json({ success: true });
 });
 
 app.post('/api/threads/:id/star', (req, res) => {
   const t = localThreads.find((x) => x.id === req.params.id);
-  if (t) t.isStarred = Boolean(req.body.isStarred);
+  if (t) { t.isStarred = Boolean(req.body.isStarred); touchLocalRevision(); }
   res.json({ success: true });
 });
 
 app.post('/api/threads/:id/archive', (req, res) => {
   const t = localThreads.find((x) => x.id === req.params.id);
-  if (t) t.isArchived = Boolean(req.body.isArchived);
+  if (t) { t.isArchived = Boolean(req.body.isArchived); touchLocalRevision(); }
   res.json({ success: true });
+});
+
+app.post('/api/threads/:id/trash', (req, res) => {
+  const t = localThreads.find((x) => x.id === req.params.id);
+  if (t) {
+    const isTrashed = Boolean(req.body.isTrashed);
+    const keepArchived = req.body.restoreArchived === true;
+    const currentTags = Array.isArray(t.tags) ? t.tags.map(String) : [];
+    const cleaned = currentTags.filter((tag: string) => tag.toUpperCase() !== 'TRASH');
+    t.tags = isTrashed ? [...cleaned, 'TRASH'] : cleaned;
+    if (!isTrashed && !keepArchived) t.isArchived = false;
+    touchLocalRevision();
+  }
+  res.json({ success: true, isTrashed: Boolean(req.body.isTrashed) });
+});
+
+app.post('/api/threads/:id/spam-review', (req, res) => {
+  const { spamStatus } = req.body || {};
+  if (!['suspected', 'not_spam'].includes(spamStatus)) {
+    return res.status(400).json({ error: 'Invalid spam review.' });
+  }
+  const t = localThreads.find((x) => x.id === req.params.id);
+  if (!t) return res.status(404).json({ error: 'Conversation not found.' });
+  const reviewedAt = new Date().toISOString();
+  t.spamStatus = spamStatus;
+  t.spamReviewedAt = reviewedAt;
+  if (spamStatus === 'not_spam') t.isArchived = false;
+  touchLocalRevision();
+  return res.json({ success: true, spamStatus, spamReviewedAt: reviewedAt });
 });
 
 app.put('/api/threads/:id', (req, res) => {
@@ -237,6 +277,7 @@ app.put('/api/threads/:id', (req, res) => {
         ? { messages: prev.messages.map((m: any) => ({ ...m, projectId: nextProjectId })) }
         : {}),
     };
+    touchLocalRevision();
   }
   res.json({ success: true });
 });
@@ -246,12 +287,44 @@ app.delete('/api/threads/:id', (req, res) => {
   const idx = localThreads.findIndex((t) => t.id === id);
   if (idx >= 0) {
     localThreads.splice(idx, 1);
+    touchLocalRevision();
   }
   res.json({ success: true });
 });
 
 app.post('/api/messages', (req, res) => {
-  res.json({ success: true });
+  const msg = req.body;
+  if (msg?.threadId) {
+    const existing = localThreads.find((t) => t.id === msg.threadId);
+    if (existing) {
+      existing.messages = Array.isArray(existing.messages) ? existing.messages : [];
+      if (!existing.messages.some((m: any) => m.id === msg.id)) {
+        existing.messages.push(msg);
+        existing.messageCount = existing.messages.length;
+        existing.lastMessageTimestamp = msg.timestamp || new Date().toISOString();
+      }
+    } else {
+      localThreads.unshift({
+        id: msg.threadId,
+        projectId: msg.projectId || 'proj-default',
+        inboxId: msg.inboxId || 'inbox-primary',
+        channel: msg.channel || 'cloudflare',
+        inboxRole: msg.inboxRole || 'general',
+        subject: msg.subject || '(No Subject)',
+        snippet: (msg.bodyText || '').slice(0, 80),
+        participants: [msg.from, ...(msg.to || [])].filter(Boolean),
+        lastMessageTimestamp: msg.timestamp || new Date().toISOString(),
+        messageCount: 1,
+        isRead: true,
+        isStarred: false,
+        isArchived: false,
+        tags: msg.isOutgoing ? ['SENT'] : ['INBOX'],
+        messages: [msg],
+      });
+    }
+    touchLocalRevision();
+  }
+  res.json({ success: true, id: msg?.id });
 });
 
 // AI Smart Reply Generation
@@ -317,7 +390,7 @@ Instructions:
 }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: DEFAULT_GEMINI_MODEL,
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -394,7 +467,7 @@ Return JSON in this format:
 }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: DEFAULT_GEMINI_MODEL,
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -479,7 +552,7 @@ Output strict JSON:
 }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: DEFAULT_GEMINI_MODEL,
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -772,7 +845,11 @@ app.post('/api/import/batch', (req, res) => {
       if (Array.isArray(t.messages)) {
         messageCount += t.messages.length;
       }
+      const idx = localThreads.findIndex((x) => x.id === t.id);
+      if (idx >= 0) localThreads[idx] = { ...localThreads[idx], ...t };
+      else localThreads.unshift(t);
     }
+    if (threadList.length > 0) touchLocalRevision();
     return res.json({
       success: true,
       threadsImported: threadList.length,

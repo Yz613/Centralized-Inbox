@@ -44,6 +44,7 @@ export interface ScheduledMail {
   toLabel: string;
   error?: string;
   attemptAt?: string;
+  attempts?: number;
   reply?: ScheduledReply;
   message?: ScheduledNewMessage;
 }
@@ -105,9 +106,13 @@ export function enqueueScheduled(
   return { ok: true, items };
 }
 
+export const SCHEDULED_STORAGE_KEY = STORAGE_KEY;
+export const MAX_SCHEDULED_ATTEMPTS = 5;
+
 export function dueScheduled(items: ScheduledMail[], now = new Date(), retryMs = 60_000): ScheduledMail[] {
   const time = now.getTime();
   return items.filter((item) => {
+    if ((item.attempts ?? 0) >= MAX_SCHEDULED_ATTEMPTS) return false;
     const sendAt = new Date(item.sendAt).getTime();
     if (!Number.isFinite(sendAt) || sendAt > time) return false;
     if (item.attemptAt) {

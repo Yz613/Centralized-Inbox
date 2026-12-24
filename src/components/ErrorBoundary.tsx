@@ -4,6 +4,7 @@ import { RotateCw, AlertTriangle } from 'lucide-react';
 interface Props {
   children: ReactNode;
   fallbackTitle?: string;
+  onReset?: () => void;
 }
 
 interface State {
@@ -27,6 +28,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   private handleReset = () => {
     this.setState({ hasError: false, error: null });
+    this.props.onReset?.();
     // Reset selected project / thread in localStorage if corrupted
     try {
       if (typeof window !== 'undefined') {

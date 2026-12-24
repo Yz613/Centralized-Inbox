@@ -2,8 +2,9 @@ import React, { createContext, useContext, useState, useEffect, useMemo, useCall
 import { Project, InboxAccount, Thread, Message, ViewFilter, InboxRole, ChannelType, InboxStream } from '../types';
 import { classifyThreadStream } from '../utils/streamClassification';
 import { getSpamStatus } from '../utils/spam';
+import { isThreadTrashed, withTrashedTag } from '../utils/trash';
 import { getLatestEligibleThread } from '../utils/latestEmail';
-import { fetchLiveGmailThreads, sendGmailEmail, gmailRelayBody, listGmailSendAs } from '../services/gmailApi';
+import { fetchLiveGmailThreads, sendGmailEmail, gmailRelayBody, listGmailSendAs, syncGmailThreadAction } from '../services/gmailApi';
 import { fetchLiveMailboxThreads, sendLiveMailMessage, persistMessageToD1, fetchStableStoredThreads, fetchMailRevision, parseMailRevision, saveGmailPage } from '../services/mailApi';
 import { shouldPollMailboxFromTab } from '../utils/mailboxPolling';
 import type { User } from 'firebase/auth';
@@ -20,9 +21,11 @@ import {
   formatOutboundHtml,
   getFollowUps,
   getSnoozeUntil as readSnoozeUntil,
+  hasActiveSnoozes,
   isThreadSnoozed,
   lastMessageOutgoing,
   notificationsOptedIn,
+  pruneExpiredSnoozes,
   setNotificationsOptedIn,
   snoozeFor,
   snoozeUntil,
@@ -37,7 +40,11 @@ import {
 import { disablePhoneAlerts, enablePhoneAlerts, phoneAlertFailure, phoneAlertStatusHint, preparePhoneAlerts, reportPushFailure, showForegroundNotification } from '../utils/webPushClient';
 import { resolveReplyInbox } from '../utils/replyMentions';
 import { plainTextFromHtml } from '../utils/emailFormatting';
+import { escapeHtml } from '../utils/composeMedia';
+import { sanitizeEmailHtml } from '../utils/trackerBlocking';
+import { splitRecipientAddresses } from '../utils/recipientAddresses';
 import {
+  SCHEDULED_STORAGE_KEY,
   dueScheduled,
   enqueueScheduled,
   loadScheduledMail,
@@ -93,13 +100,16 @@ interface InboxContextType {
   archiveThreads: (threadIds: string[]) => void;
   deleteThread: (threadId: string) => void;
   deleteThreads: (threadIds: string[]) => void;
+  emptyTrash: () => Promise<void>;
+  restoreThread: (threadId: string) => void;
+  restoreThreads: (threadIds: string[]) => void;
   selectionMode: boolean;
   selectedThreadIds: string[];
   setSelectionMode: (on: boolean) => void;
   toggleThreadSelection: (threadId: string) => void;
   replaceThreadSelection: (threadIds: string[]) => void;
   clearThreadSelection: () => void;
-  undoToast: { label: string } | null;
+  undoToast: { label: string; actionLabel?: string; onAction?: () => void } | null;
   undoLastAction: () => void;
 
   sendReply: (
@@ -150,6 +160,7 @@ interface InboxContextType {
   moveThreadToProject: (threadId: string, projectId: string) => Promise<void>;
   moveThreadsToProject: (threadIds: string[], projectId: string) => Promise<void>;
   reviewThreadSpam: (threadId: string, status: 'suspected' | 'not_spam') => Promise<void>;
+  triageThread: (threadId: string, forceFresh?: boolean) => Promise<{ success: boolean; error?: string }>;
   addInbox: (data: {
     name: string;
     email: string;
@@ -378,6 +389,9 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Scoped & collapsed thread list for current project / mailbox / role filter
   const collapsedScopedThreads = useMemo(() => {
+    if (selectedProjectId === 'all' && selectedInboxId === 'all' && selectedRole === 'all') {
+      return unifiedThreads;
+    }
     const scoped = threads.filter((t) => {
       if (selectedProjectId !== 'all' && t.projectId !== selectedProjectId) return false;
       if (selectedInboxId !== 'all' && !threadInMailbox(t, selectedInboxId)) return false;
@@ -391,22 +405,26 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const msgs = deduplicateMessages(t.messages || []);
       return { ...t, messages: msgs, messageCount: msgs.length };
     });
-  }, [threads, selectedProjectId, selectedInboxId, selectedRole]);
+  }, [unifiedThreads, threads, selectedProjectId, selectedInboxId, selectedRole]);
+
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const streamCounts = useMemo(() => {
     let primary = 0;
     let feed = 0;
     let paper_trail = 0;
     for (const t of collapsedScopedThreads) {
+      if (isThreadTrashed(t)) continue;
       if (t.isArchived) continue;
       if (getSpamStatus(t) === 'suspected') continue;
+      if (isThreadSnoozed(t.id, nowTick)) continue;
       const s = classifyThreadStream(t);
       if (s === 'feed') feed++;
       else if (s === 'paper_trail') paper_trail++;
       else primary++;
     }
     return { primary, feed, paper_trail };
-  }, [collapsedScopedThreads]);
+  }, [collapsedScopedThreads, nowTick]);
   const [searchQuery, setSearchQueryState] = useState('');
   const setSearchQuery = useCallback((query: string) => {
     setSearchQueryState(query);
@@ -423,10 +441,9 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const lastFullReadRef = useRef(0);
   const mailGenerationRef = useRef(0);
   const [isLoaded, setIsLoaded] = useState(false);
-  const [nowTick, setNowTick] = useState(() => Date.now());
   const [scheduledMail, setScheduledMail] = useState<ScheduledMail[]>(() => loadScheduledMail());
   const scheduledFlushRef = useRef(false);
-  const [undoToast, setUndoToast] = useState<{ label: string } | null>(null);
+  const [undoToast, setUndoToast] = useState<{ label: string; actionLabel?: string; onAction?: () => void } | null>(null);
   const [gmailSendAs, setGmailSendAs] = useState<string[]>([]);
   const [replyRequest, setReplyRequest] = useState<{ threadId: string; message: Message | null; token: number } | null>(null);
   const replyRequestSeqRef = useRef(0);
@@ -497,7 +514,13 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const seenThreadIdsRef = useRef<Set<string> | null>(null);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 30000);
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      const pruned = pruneExpiredSnoozes(now);
+      if (pruned || hasActiveSnoozes(now)) {
+        setNowTick(now);
+      }
+    }, 30000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -596,12 +619,32 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             },
           }).then((snapshot) => {
             if (isMounted && generation === mailGenerationRef.current) {
+              // Hydrate server-synced snoozes onto local snooze map so desktop & phone stay in sync
+              for (const t of snapshot.threads) {
+                if (t.snoozedUntil && Date.parse(t.snoozedUntil) > Date.now()) {
+                  snoozeUntil(t.id, t.snoozedUntil);
+                }
+              }
               // Only a verified, complete snapshot can remove conversations deleted on another device.
               setThreads(sanitizeThreads(snapshot.threads));
               mailRevisionRef.current = snapshot.revision;
               lastFullReadRef.current = Date.now();
             }
           }),
+          jsonOf('/api/scheduled').then((data) => {
+            if (isMounted && Array.isArray(data.items) && data.items.length > 0) {
+              const merged = [...loadScheduledMail()];
+              const seenIds = new Set(merged.map((m) => m.id));
+              for (const item of data.items) {
+                if (item?.id && !seenIds.has(item.id)) {
+                  merged.push(item);
+                  seenIds.add(item.id);
+                }
+              }
+              saveScheduledMail(merged);
+              setScheduledMail(merged);
+            }
+          }).catch(() => {}),
         ]);
         for (const result of loads) {
           if (isMounted && result.status === 'rejected') setSyncError(result.reason?.message || 'Could not load mail. Displaying cached mail.');
@@ -623,13 +666,13 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, []);
 
-  const refreshStoredMail = useCallback(async () => {
+  const refreshStoredMail = useCallback(async (knownRevision?: string) => {
     if (refreshRunningRef.current || undoTimerRef.current) return;
     const generation = mailGenerationRef.current;
     refreshRunningRef.current = true;
     try {
       const [latestRevision, response] = await Promise.all([
-        fetchMailRevision(),
+        knownRevision !== undefined ? Promise.resolve(knownRevision) : fetchMailRevision(),
         fetch('/api/inboxes'),
       ]);
       if (!response.ok) throw new Error('Could not check account health.');
@@ -682,11 +725,10 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const watchForMailChanges = async () => {
       if (stopped || document.visibilityState === 'hidden') return;
       try {
-        const response = await fetch('/api/mail/revision');
-        if (!response.ok) return;
-        const body = await response.json();
-        const revision = String(body.revision ?? '');
-        if (mailRevisionRef.current === null || revision !== mailRevisionRef.current) await refreshStoredMail();
+        const revision = await fetchMailRevision();
+        if (mailRevisionRef.current === null || revision !== mailRevisionRef.current) {
+          await refreshStoredMail(revision);
+        }
       } catch {
         // The next check retries.
       }
@@ -716,7 +758,12 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.INBOXES, JSON.stringify(inboxes));
+      // Never persist plaintext app passwords into browser localStorage
+      const safeInboxes = inboxes.map(({ appPassword, zohoAppPassword, ...rest }) => ({
+        ...rest,
+        hasAppPassword: Boolean(rest.hasAppPassword || appPassword || zohoAppPassword),
+      }));
+      localStorage.setItem(STORAGE_KEYS.INBOXES, JSON.stringify(safeInboxes));
     } catch (e) {
       console.error('Storage error', e);
     }
@@ -774,23 +821,38 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     if (!isLoaded) return;
     if (!notificationsEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') {
-      seenThreadIdsRef.current = new Set(threads.flatMap((t) => t.messages.map(m => m.id)));
+      seenThreadIdsRef.current = null;
       return;
     }
     if (!seenThreadIdsRef.current) {
-      seenThreadIdsRef.current = new Set(threads.flatMap((t) => t.messages.map(m => m.id)));
+      seenThreadIdsRef.current = new Set(threads.flatMap((t) => t.messages.map((m) => m.id)));
       return;
     }
     const seen = seenThreadIdsRef.current;
     threads.forEach((t) => {
-      if (t.messages.some(m => !m.isOutgoing && !seen.has(m.id) && Date.now() - Date.parse(m.timestamp) < 2 * 60 * 60 * 1000) && !lastMessageOutgoing(t.messages)) {
+      const suppress =
+        isThreadTrashed(t) ||
+        t.isArchived ||
+        getSpamStatus(t) === 'suspected' ||
+        isThreadSnoozed(t.id, Date.now()) ||
+        classifyThreadStream(t) === 'feed';
+      if (
+        !suppress &&
+        t.messages.some(
+          (m) =>
+            !m.isOutgoing &&
+            !seen.has(m.id) &&
+            Date.now() - (Date.parse(m.timestamp) || 0) < 2 * 60 * 60 * 1000
+        ) &&
+        !lastMessageOutgoing(t.messages)
+      ) {
         void showForegroundNotification(
           t.subject || 'New mail',
           t.snippet || t.participants[0]?.name || 'New conversation',
-          t.id,
+          t.id
         ).catch(() => {});
       }
-      t.messages.forEach(m => seen.add(m.id));
+      t.messages.forEach((m) => seen.add(m.id));
     });
   }, [threads, notificationsEnabled, isLoaded]);
 
@@ -818,6 +880,9 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [setSelectedThreadId]);
 
+  const inboxesRef = useRef(inboxes);
+  inboxesRef.current = inboxes;
+
   // When a specific mailbox is selected, filter to that inbox
   const selectMailbox = useCallback((id: string | 'all') => {
     setSelectedInboxId(id);
@@ -829,15 +894,12 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setSelectedThreadId(null);
     }
     if (id !== 'all') {
-      setInboxes((currentInboxes) => {
-        const targetInbox = currentInboxes.find((i) => i.id === id);
-        if (targetInbox?.projectId) {
-          setSelectedProjectId(targetInbox.projectId);
-        } else {
-          setSelectedProjectId('all');
-        }
-        return currentInboxes;
-      });
+      const targetInbox = inboxesRef.current.find((i) => i.id === id);
+      if (targetInbox?.projectId) {
+        setSelectedProjectId(targetInbox.projectId);
+      } else {
+        setSelectedProjectId('all');
+      }
       setSelectedRole('all');
     }
   }, [setSelectedThreadId]);
@@ -872,8 +934,12 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Filtered and Chronologically Ordered Threads
   const filteredThreads = useMemo(() => {
     const searching = Boolean(searchQuery.trim());
+    if (!searching && viewFilter === 'scheduled') {
+      return [];
+    }
     const rawQ = searching ? searchQuery.toLowerCase().trim() : '';
     const wantsSpam = searching && (rawQ.includes('in:spam') || rawQ.includes('is:spam') || viewFilter === 'spam');
+    const wantsTrash = searching && (rawQ.includes('in:trash') || rawQ.includes('is:trash') || viewFilter === 'trash');
 
     const cleanQ = searching
       ? rawQ
@@ -888,15 +954,24 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           .replace(/in:archive/g, '')
           .replace(/in:spam/g, '')
           .replace(/is:spam/g, '')
+          .replace(/in:trash/g, '')
+          .replace(/is:trash/g, '')
           .trim()
       : '';
     const terms = cleanQ ? cleanQ.split(/\s+/).filter(Boolean) : [];
 
     const result = collapsedScopedThreads.filter((t) => {
+      const inTrash = isThreadTrashed(t);
+      if (viewFilter === 'trash') {
+        if (!inTrash) return false;
+      } else if (inTrash && (!searching || !wantsTrash)) {
+        return false;
+      }
+
       const inSpam = getSpamStatus(t) === 'suspected';
       if (viewFilter === 'spam') {
         if (!inSpam) return false;
-      } else if (inSpam && (!searching || !wantsSpam)) {
+      } else if (inSpam && viewFilter !== 'trash' && (!searching || !wantsSpam)) {
         return false;
       }
 
@@ -904,7 +979,9 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const hasOutgoing = t.messages.some((m) => m.isOutgoing) || t.tags.includes('SENT');
 
       if (!searching) {
-        if (viewFilter === 'all_mail') {
+        if (viewFilter === 'trash') {
+          // already filtered to trashed threads above
+        } else if (viewFilter === 'all_mail') {
           // no archive or snooze exclusion
         } else if (viewFilter === 'sent') {
           if (!hasOutgoing) return false;
@@ -920,7 +997,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (viewFilter === 'waiting' && (t.messages.length === 0 || !lastMessageOutgoing(t.messages))) return false;
         }
 
-        if (viewFilter !== 'spam' && viewFilter !== 'unread' && activeStream !== 'all') {
+        if (viewFilter !== 'spam' && viewFilter !== 'trash' && viewFilter !== 'unread' && activeStream !== 'all') {
           const stream = classifyThreadStream(t);
           if (stream !== activeStream) return false;
         }
@@ -943,7 +1020,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (rawQ.includes('in:sent') && !hasOutgoing) {
           return false;
         }
-        if (rawQ.includes('in:inbox') && (t.isArchived || inSpam)) {
+        if (rawQ.includes('in:inbox') && (t.isArchived || inSpam || inTrash)) {
           return false;
         }
         if (rawQ.includes('in:archive') && !t.isArchived) {
@@ -1105,13 +1182,16 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const isArchived = currentThread.isArchived;
         const isSnoozed = isThreadSnoozed(currentThread.id, nowTick);
         const isSpam = getSpamStatus(currentThread) === 'suspected';
+        const isTrashed = isThreadTrashed(currentThread);
 
         const shouldDismiss =
           !matchesProject ||
           !matchesInbox ||
-          (viewFilter !== 'archived' && viewFilter !== 'all_mail' && isArchived) ||
-          (viewFilter !== 'snoozed' && viewFilter !== 'all_mail' && isSnoozed) ||
-          (viewFilter !== 'spam' && isSpam);
+          (viewFilter === 'trash' && !isTrashed) ||
+          (viewFilter !== 'trash' && isTrashed) ||
+          (viewFilter !== 'archived' && viewFilter !== 'all_mail' && viewFilter !== 'trash' && isArchived) ||
+          (viewFilter !== 'snoozed' && viewFilter !== 'all_mail' && viewFilter !== 'trash' && isSnoozed) ||
+          (viewFilter !== 'spam' && viewFilter !== 'trash' && isSpam);
 
         if (!shouldDismiss) {
           // The thread is still valid in the current workspace/inbox (e.g. marked as read while viewing 'unread' filter).
@@ -1137,26 +1217,40 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [isLoaded, filteredThreads, threads, selectedThreadId, selectedInboxId, selectedProjectId, viewFilter, activeStream, nowTick]);
 
   const totalUnreadCount = useMemo(() => {
-    return unifiedThreads.filter((t) => !t.isRead && !t.isArchived && !isThreadSnoozed(t.id, nowTick)).length;
+    return unifiedThreads.filter(
+      (t) =>
+        !t.isRead &&
+        !t.isArchived &&
+        !isThreadTrashed(t) &&
+        getSpamStatus(t) !== 'suspected' &&
+        !isThreadSnoozed(t.id, nowTick)
+    ).length;
   }, [unifiedThreads, nowTick]);
 
-  const inboxesWithUnread = useMemo(
-    () => {
-      const signatures = getInboxSignatures();
-      return inboxes.map((inbox) => ({
-        ...inbox,
-        signature: inbox.signature || signatures[inbox.id] || undefined,
-        unreadCount: threads.filter(
-          (t) =>
-            threadInMailbox(t, inbox.id) &&
-            !t.isRead &&
-            !t.isArchived &&
-            !isThreadSnoozed(t.id, nowTick)
-        ).length,
-      }));
-    },
-    [inboxes, threads, nowTick]
-  );
+  const inboxesWithUnread = useMemo(() => {
+    const signatures = getInboxSignatures();
+    const unreadByInbox = new Map<string, number>();
+    for (const t of threads) {
+      if (t.isRead || t.isArchived || isThreadTrashed(t) || getSpamStatus(t) === 'suspected' || isThreadSnoozed(t.id, nowTick)) {
+        continue;
+      }
+      const seenForThread = new Set<string>();
+      if (t.inboxId) {
+        seenForThread.add(t.inboxId);
+      }
+      for (const m of t.messages || []) {
+        if (m.inboxId) seenForThread.add(m.inboxId);
+      }
+      for (const id of seenForThread) {
+        unreadByInbox.set(id, (unreadByInbox.get(id) || 0) + 1);
+      }
+    }
+    return inboxes.map((inbox) => ({
+      ...inbox,
+      signature: inbox.signature || signatures[inbox.id] || undefined,
+      unreadCount: unreadByInbox.get(inbox.id) || 0,
+    }));
+  }, [inboxes, threads, nowTick]);
 
   const visibleProjectInboxes = useMemo(() => {
     if (selectedProjectId === 'all') return inboxesWithUnread;
@@ -1168,31 +1262,48 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [projects]
   );
 
-  const armUndo = useCallback((label: string, undo: () => void, commit: () => void) => {
-    if (undoTimerRef.current) {
-      window.clearTimeout(undoTimerRef.current);
-      undoCommitRef.current?.();
-    }
-    undoFnRef.current = () => {
-      if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-      undoCommitRef.current = null;
-      undoFnRef.current = null;
-      undo();
-      setUndoToast(null);
-    };
-    undoCommitRef.current = () => {
-      commit();
-      undoTimerRef.current = null;
-      undoCommitRef.current = null;
-      undoFnRef.current = null;
-      setUndoToast(null);
-    };
-    setUndoToast({ label });
-    undoTimerRef.current = window.setTimeout(() => {
-      undoCommitRef.current?.();
-    }, 5000);
-  }, []);
+  const armUndo = useCallback(
+    (
+      label: string,
+      undo: () => void,
+      commit: () => void,
+      secondary?: { actionLabel: string; onAction: () => void }
+    ) => {
+      if (undoTimerRef.current) {
+        window.clearTimeout(undoTimerRef.current);
+        undoCommitRef.current?.();
+      }
+      undoFnRef.current = () => {
+        if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+        undoTimerRef.current = null;
+        undoCommitRef.current = null;
+        undoFnRef.current = null;
+        undo();
+        setUndoToast(null);
+      };
+      undoCommitRef.current = () => {
+        commit();
+        undoTimerRef.current = null;
+        undoCommitRef.current = null;
+        undoFnRef.current = null;
+        setUndoToast(null);
+      };
+      setUndoToast({
+        label,
+        actionLabel: secondary?.actionLabel,
+        onAction: secondary
+          ? () => {
+              secondary.onAction();
+              setUndoToast(null);
+            }
+          : undefined,
+      });
+      undoTimerRef.current = window.setTimeout(() => {
+        undoCommitRef.current?.();
+      }, secondary ? 7000 : 5000);
+    },
+    []
+  );
 
   const undoLastAction = useCallback(() => {
     undoFnRef.current?.();
@@ -1247,17 +1358,16 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const toggleStar = useCallback((threadId: string) => {
     const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
     const idSet = new Set(ids);
-    setThreads((prev) => {
-      const nextStarred = !prev.some((t) => idSet.has(t.id) && t.isStarred);
-      for (const id of idSet) {
-        fetch(`/api/threads/${id}/star`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ isStarred: nextStarred }),
-        }).catch(() => {});
-      }
-      return prev.map((t) => (idSet.has(t.id) ? { ...t, isStarred: nextStarred } : t));
-    });
+    const nextStarred = !threadsRef.current.some((t) => idSet.has(t.id) && t.isStarred);
+    mailGenerationRef.current += 1;
+    setThreads((prev) => prev.map((t) => (idSet.has(t.id) ? { ...t, isStarred: nextStarred } : t)));
+    for (const id of idSet) {
+      fetch(`/api/threads/${id}/star`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isStarred: nextStarred }),
+      }).catch(() => {});
+    }
   }, [selectedInboxId]);
 
   const starThreads = useCallback((threadIds: string[], isStarred: boolean) => {
@@ -1266,6 +1376,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       : threadIds;
     const idSet = new Set(ids);
     if (idSet.size === 0) return;
+    mailGenerationRef.current += 1;
     setThreads((prev) => prev.map((t) => (idSet.has(t.id) ? { ...t, isStarred } : t)));
     for (const id of idSet) {
       fetch(`/api/threads/${id}/star`, {
@@ -1282,10 +1393,12 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const snapshots = threadsRef.current.filter((t) => idSet.has(t.id));
     if (snapshots.length === 0) return;
     const nextArchived = !snapshots.every((t) => t.isArchived);
+    mailGenerationRef.current += 1;
     setThreads((prev) => prev.map((t) => (idSet.has(t.id) ? { ...t, isArchived: nextArchived } : t)));
     armUndo(
       nextArchived ? 'Conversation archived' : 'Conversation moved back to inbox',
       () => {
+        mailGenerationRef.current += 1;
         setThreads((prev) => prev.map((t) => {
           const snap = snapshots.find((s) => s.id === t.id);
           return snap ? { ...t, isArchived: snap.isArchived } : t;
@@ -1311,11 +1424,13 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const snapshots = threadsRef.current.filter((t) => idSet.has(t.id));
     if (snapshots.length === 0) return;
     const nextArchived = !snapshots.every((t) => t.isArchived);
+    mailGenerationRef.current += 1;
     setThreads((prev) => prev.map((t) => (idSet.has(t.id) ? { ...t, isArchived: nextArchived } : t)));
     setSelectedThreadIds((prev) => prev.filter((id) => !idSet.has(id)));
     armUndo(
       `${threadIds.length} conversation${threadIds.length === 1 ? '' : 's'} ${nextArchived ? 'archived' : 'moved back'}`,
       () => {
+        mailGenerationRef.current += 1;
         setThreads((prev) =>
           prev.map((t) => {
             const snap = snapshots.find((s) => s.id === t.id);
@@ -1340,30 +1455,63 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const idSet = new Set(ids);
     const snapshots = threadsRef.current.filter((t) => idSet.has(t.id));
     if (snapshots.length === 0) return;
-    const deleteOnServer = () => {
-      for (const snap of snapshots) {
-        fetch(`/api/threads/${snap.id}`, { method: 'DELETE' }).catch(() => {});
-      }
-    };
+
+    const alreadyTrashed = snapshots.every((t) => isThreadTrashed(t));
+    if (alreadyTrashed) {
+      // Defer permanent DELETE until the 5s Undo window expires so Undo is 100% lossless
+      mailGenerationRef.current += 1;
+      setThreads((prev) => prev.filter((t) => !idSet.has(t.id)));
+      setSelectedThreadId((curr) => (curr && idSet.has(curr) ? null : curr));
+      armUndo(
+        'Conversation permanently deleted',
+        () => {
+          mailGenerationRef.current += 1;
+          setThreads((prev) => mergeThreadLists(prev, snapshots));
+          setSelectedThreadId(threadId);
+        },
+        () => {
+          for (const snap of snapshots) {
+            fetch(`/api/threads/${snap.id}`, { method: 'DELETE' }).catch(() => {});
+          }
+        }
+      );
+      return;
+    }
+
     mailGenerationRef.current += 1;
-    setThreads((prev) => prev.filter((t) => !idSet.has(t.id)));
+    setThreads((prev) =>
+      prev.map((t) => (idSet.has(t.id) ? { ...t, tags: withTrashedTag(t.tags, true) } : t))
+    );
     setSelectedThreadId((curr) => (curr && idSet.has(curr) ? null : curr));
-    deleteOnServer();
+    for (const snap of snapshots) {
+      fetch(`/api/threads/${snap.id}/trash`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isTrashed: true }),
+      }).catch(() => {});
+    }
     armUndo(
-      'Conversation deleted',
+      'Moved to Trash',
       () => {
         mailGenerationRef.current += 1;
-        setThreads((prev) => mergeThreadLists(prev, snapshots));
+        setThreads((prev) =>
+          prev.map((t) => {
+            const snap = snapshots.find((s) => s.id === t.id);
+            return snap ? { ...t, tags: snap.tags, isArchived: snap.isArchived } : t;
+          })
+        );
         setSelectedThreadId(threadId);
-        fetch('/api/import/batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ threads: snapshots, notify: false }),
-        }).catch(() => {});
+        for (const snap of snapshots) {
+          fetch(`/api/threads/${snap.id}/trash`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isTrashed: false, restoreArchived: snap.isArchived }),
+          }).catch(() => {});
+        }
       },
-      deleteOnServer
+      () => {}
     );
-  }, [armUndo, selectedInboxId]);
+  }, [armUndo, selectedInboxId, setSelectedThreadId]);
 
   const deleteThreads = useCallback((threadIds: string[]) => {
     const ids = selectedInboxId === 'all'
@@ -1372,30 +1520,176 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const idSet = new Set(ids);
     const snapshots = threadsRef.current.filter((t) => idSet.has(t.id));
     if (snapshots.length === 0) return;
-    const deleteOnServer = () => {
-      for (const snap of snapshots) {
-        fetch(`/api/threads/${snap.id}`, { method: 'DELETE' }).catch(() => {});
-      }
-    };
+
+    const alreadyTrashed = snapshots.every((t) => isThreadTrashed(t));
+    if (alreadyTrashed) {
+      // Defer permanent DELETE until the 5s Undo window expires so Undo is 100% lossless
+      mailGenerationRef.current += 1;
+      setThreads((prev) => prev.filter((t) => !idSet.has(t.id)));
+      setSelectedThreadId((curr) => (curr && idSet.has(curr) ? null : curr));
+      setSelectedThreadIds((prev) => prev.filter((id) => !idSet.has(id)));
+      armUndo(
+        `${threadIds.length} conversation${threadIds.length === 1 ? '' : 's'} permanently deleted`,
+        () => {
+          mailGenerationRef.current += 1;
+          setThreads((prev) => mergeThreadLists(prev, snapshots));
+        },
+        () => {
+          for (const snap of snapshots) {
+            fetch(`/api/threads/${snap.id}`, { method: 'DELETE' }).catch(() => {});
+          }
+        }
+      );
+      return;
+    }
+
     mailGenerationRef.current += 1;
-    setThreads((prev) => prev.filter((t) => !idSet.has(t.id)));
+    setThreads((prev) =>
+      prev.map((t) => (idSet.has(t.id) ? { ...t, tags: withTrashedTag(t.tags, true) } : t))
+    );
     setSelectedThreadId((curr) => (curr && idSet.has(curr) ? null : curr));
     setSelectedThreadIds((prev) => prev.filter((id) => !idSet.has(id)));
-    deleteOnServer();
+    for (const snap of snapshots) {
+      fetch(`/api/threads/${snap.id}/trash`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isTrashed: true }),
+      }).catch(() => {});
+    }
     armUndo(
-      `${threadIds.length} conversation${threadIds.length === 1 ? '' : 's'} deleted`,
+      `${threadIds.length} conversation${threadIds.length === 1 ? '' : 's'} moved to Trash`,
       () => {
         mailGenerationRef.current += 1;
-        setThreads((prev) => mergeThreadLists(prev, snapshots));
-        fetch('/api/import/batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ threads: snapshots, notify: false }),
-        }).catch(() => {});
+        setThreads((prev) =>
+          prev.map((t) => {
+            const snap = snapshots.find((s) => s.id === t.id);
+            return snap ? { ...t, tags: snap.tags, isArchived: snap.isArchived } : t;
+          })
+        );
+        for (const snap of snapshots) {
+          fetch(`/api/threads/${snap.id}/trash`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isTrashed: false, restoreArchived: snap.isArchived }),
+          }).catch(() => {});
+        }
       },
-      deleteOnServer
+      () => {}
     );
-  }, [armUndo, selectedInboxId]);
+  }, [armUndo, selectedInboxId, setSelectedThreadId]);
+
+  const emptyTrash = useCallback(async () => {
+    const trashedIds = new Set(
+      threadsRef.current
+        .filter((t) => {
+          if (!isThreadTrashed(t)) return false;
+          if (selectedProjectId !== 'all' && t.projectId !== selectedProjectId) return false;
+          if (selectedInboxId !== 'all' && !threadInMailbox(t, selectedInboxId)) return false;
+          return true;
+        })
+        .map((t) => t.id)
+    );
+    if (trashedIds.size === 0) return;
+    mailGenerationRef.current += 1;
+    setThreads((prev) => prev.filter((t) => !trashedIds.has(t.id)));
+    setSelectedThreadId((curr) => (curr && trashedIds.has(curr) ? null : curr));
+    setSelectedThreadIds((prev) => prev.filter((id) => !trashedIds.has(id)));
+    const q = new URLSearchParams();
+    if (selectedProjectId !== 'all') q.set('projectId', selectedProjectId);
+    if (selectedInboxId !== 'all') q.set('inboxId', selectedInboxId);
+    await fetch(`/api/trash${q.toString() ? `?${q}` : ''}`, { method: 'DELETE' }).catch(() => {});
+  }, [selectedProjectId, selectedInboxId, setSelectedThreadId]);
+
+  const restoreThread = useCallback((threadId: string) => {
+    const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
+    const idSet = new Set(ids);
+    const snapshots = threadsRef.current.filter((t) => idSet.has(t.id));
+    if (snapshots.length === 0) return;
+
+    mailGenerationRef.current += 1;
+    setThreads((prev) =>
+      prev.map((t) =>
+        idSet.has(t.id)
+          ? { ...t, tags: withTrashedTag(t.tags, false), isArchived: false }
+          : t
+      )
+    );
+    setSelectedThreadId((curr) => (curr && idSet.has(curr) ? null : curr));
+    for (const snap of snapshots) {
+      fetch(`/api/threads/${snap.id}/trash`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isTrashed: false }),
+      }).catch(() => {});
+    }
+    armUndo(
+      'Restored to Inbox',
+      () => {
+        mailGenerationRef.current += 1;
+        setThreads((prev) =>
+          prev.map((t) => {
+            const snap = snapshots.find((s) => s.id === t.id);
+            return snap ? { ...t, tags: snap.tags, isArchived: snap.isArchived } : t;
+          })
+        );
+        for (const snap of snapshots) {
+          fetch(`/api/threads/${snap.id}/trash`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isTrashed: true }),
+          }).catch(() => {});
+        }
+      },
+      () => {}
+    );
+  }, [armUndo, selectedInboxId, setSelectedThreadId]);
+
+  const restoreThreads = useCallback((threadIds: string[]) => {
+    const ids = selectedInboxId === 'all'
+      ? threadIds.flatMap((id) => threadMemberIdsMapRef.current.get(id) || [id])
+      : threadIds;
+    const idSet = new Set(ids);
+    const snapshots = threadsRef.current.filter((t) => idSet.has(t.id));
+    if (snapshots.length === 0) return;
+
+    mailGenerationRef.current += 1;
+    setThreads((prev) =>
+      prev.map((t) =>
+        idSet.has(t.id)
+          ? { ...t, tags: withTrashedTag(t.tags, false), isArchived: false }
+          : t
+      )
+    );
+    setSelectedThreadId((curr) => (curr && idSet.has(curr) ? null : curr));
+    setSelectedThreadIds((prev) => prev.filter((id) => !idSet.has(id)));
+    for (const snap of snapshots) {
+      fetch(`/api/threads/${snap.id}/trash`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isTrashed: false }),
+      }).catch(() => {});
+    }
+    armUndo(
+      `${threadIds.length} conversation${threadIds.length === 1 ? '' : 's'} restored to Inbox`,
+      () => {
+        mailGenerationRef.current += 1;
+        setThreads((prev) =>
+          prev.map((t) => {
+            const snap = snapshots.find((s) => s.id === t.id);
+            return snap ? { ...t, tags: snap.tags, isArchived: snap.isArchived } : t;
+          })
+        );
+        for (const snap of snapshots) {
+          fetch(`/api/threads/${snap.id}/trash`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ isTrashed: true }),
+          }).catch(() => {});
+        }
+      },
+      () => {}
+    );
+  }, [armUndo, selectedInboxId, setSelectedThreadId]);
 
   // Connect Google Account via Firebase Auth
   const connectGoogleAccount = useCallback(async () => {
@@ -1423,7 +1717,26 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         (i) => i.channel === 'gmail' && (i.email || '').toLowerCase() === (userEmail || '').toLowerCase()
       );
 
-      const targetProject = activeProject || projects[0];
+      let targetProject = activeProject || projects[0];
+      if (!targetProject) {
+        const defaultProj: Project = {
+          id: `proj-${Date.now()}`,
+          name: 'My Workspace',
+          description: 'Default workspace created automatically on Gmail sign-in',
+          color: '#3B82F6',
+          accentColor: '#E2E8F0',
+          inboxIds: [],
+          createdAt: new Date().toISOString(),
+        };
+        setProjects((prev) => [...prev, defaultProj]);
+        setSelectedProjectId(defaultProj.id);
+        await fetch('/api/projects', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(defaultProj),
+        }).catch(() => {});
+        targetProject = defaultProj;
+      }
 
       if (!targetInbox && targetProject) {
         const newInbox: InboxAccount = {
@@ -1502,26 +1815,50 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIsSyncing(true);
     const failures: string[] = [];
     try {
-      for (const inbox of inboxes) {
-        if (inbox.hasAppPassword || inbox.appPassword || inbox.zohoAppPassword) {
-          // Routing inboxes get mail through Email Routing; the background job handles their mailbox history.
-          if (!shouldPollMailboxFromTab(inbox)) continue;
-          try { await fetchLiveMailboxThreads({ email:inbox.email,inboxId:inbox.id }); }
-          catch (error:any) { failures.push(`${inbox.email}: ${error.message}`); }
-        } else if (inbox.channel === 'gmail') {
-          if (!isGoogleConnected || (googleUser?.email || '').toLowerCase() !== (inbox.email || '').toLowerCase()) {
-            failures.push(`Reconnect ${inbox.email}. Google Sign-In only syncs while this page is open; use an App Password for background checks.`);
-            continue;
+      const queue = [...inboxes];
+      const concurrency = Math.min(3, Math.max(1, queue.length));
+      const runWorker = async () => {
+        while (queue.length > 0) {
+          const inbox = queue.shift();
+          if (!inbox) return;
+          if (inbox.hasAppPassword || inbox.appPassword || inbox.zohoAppPassword) {
+            // Routing inboxes get mail through Email Routing; the background job handles their mailbox history.
+            if (!shouldPollMailboxFromTab(inbox)) continue;
+            try {
+              await fetchLiveMailboxThreads({ email: inbox.email, inboxId: inbox.id });
+            } catch (error: any) {
+              failures.push(`${inbox.email}: ${error.message}`);
+            }
+          } else if (inbox.channel === 'gmail') {
+            if (!isGoogleConnected || (googleUser?.email || '').toLowerCase() !== (inbox.email || '').toLowerCase()) {
+              failures.push(`Reconnect ${inbox.email}. Google Sign-In only syncs while this page is open; use an App Password for background checks.`);
+              continue;
+            }
+            try {
+              await fetchLiveGmailThreads({
+                projectId: inbox.projectId,
+                inboxId: inbox.id,
+                userEmail: inbox.email,
+                inboxRole: inbox.role,
+                onPage: async (page) => {
+                  await saveGmailPage(page);
+                  mailGenerationRef.current += 1;
+                  setThreads((prev) => mergeThreadLists(prev, page));
+                },
+              });
+            } catch (error: any) {
+              failures.push(`${inbox.email}: ${error.message}`);
+            }
           }
-          try {
-            await fetchLiveGmailThreads({ projectId:inbox.projectId,inboxId:inbox.id,userEmail:inbox.email,inboxRole:inbox.role,
-              onPage:async page => { await saveGmailPage(page); mailGenerationRef.current += 1; setThreads(prev => mergeThreadLists(prev,page)); } });
-          } catch (error:any) { failures.push(`${inbox.email}: ${error.message}`); }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
       await refreshStoredMail();
       if (failures.length) setSyncError(failures.join(' • '));
-    } finally { syncRunningRef.current = false; setIsSyncing(false); }
+    } finally {
+      syncRunningRef.current = false;
+      setIsSyncing(false);
+    }
   }, [inboxes, isGoogleConnected, googleUser, refreshStoredMail]);
   const syncCallbackRef = useRef(syncAllInboxes);
   syncCallbackRef.current = syncAllInboxes;
@@ -1659,6 +1996,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         attachments: reply.attachments,
       };
 
+      mailGenerationRef.current += 1;
       setThreads((prev) =>
         prev.map((t) =>
           t.id === threadId
@@ -1677,10 +2015,11 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const dispatch = async () => {
             if (pwd || targetInbox?.hasAppPassword || sendsFromDomain) {
               const isZoho = targetInbox?.channel === 'zoho' || (targetInbox?.email || '').toLowerCase().includes('zoho');
+              const zohoHost = targetInbox?.zohoRegion ? `smtp.zoho.${targetInbox.zohoRegion}` : 'smtp.zoho.com';
               const sent = await sendLiveMailMessage({
                 email: targetInbox!.email,
                 appPassword: sendsFromDomain ? undefined : pwd,
-                smtpHost: sendsFromDomain ? undefined : targetInbox?.smtpHost || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com'),
+                smtpHost: sendsFromDomain ? undefined : targetInbox?.smtpHost || (isZoho ? zohoHost : 'smtp.gmail.com'),
                 smtpPort: sendsFromDomain ? undefined : targetInbox?.smtpPort || 465,
                 to: recipients,
                 cc: reply.cc,
@@ -1701,8 +2040,24 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               if (sent.rejected?.length) {
                 setSyncError(`Sent, but the provider refused: ${sent.rejected.join(', ')}`);
               }
+              // Server /api/mail/send already persisted the message in D1; reconcile the optimistic pending ID cleanly
+              if (sent.messageId) {
+                mailGenerationRef.current += 1;
+                setThreads((prev) =>
+                  prev.map((t) =>
+                    t.id === threadId
+                      ? {
+                          ...t,
+                          messages: t.messages.map((m) =>
+                            m.id === pendingId ? { ...m, id: sent.messageId!, messageId: sent.messageId } : m
+                          ),
+                        }
+                      : t
+                  )
+                );
+              }
             } else {
-              await sendGmailEmail({
+              const sent = await sendGmailEmail({
                 toAddress: recipients.join(', '),
                 subject: subjectToSend,
                 bodyText: bodyToSend,
@@ -1710,12 +2065,32 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 fromEmail,
                 replyTo: canSendAs ? undefined : targetInbox?.email,
                 threadId: threadId.startsWith('gmail-thread-') ? threadId : undefined,
+                inReplyTo: latestMessage?.messageId || undefined,
+                references:
+                  latestMessage?.references ||
+                  (latestMessage?.messageId ? [latestMessage.messageId] : undefined),
                 cc: reply.cc,
                 bcc: reply.bcc,
                 attachments: realAttachments,
               });
+              const persistedMsg: Message = sent?.id
+                ? { ...outgoingMsg, id: `gmail-${sent.id}`, messageId: sent.id }
+                : outgoingMsg;
+              if (sent?.id) {
+                mailGenerationRef.current += 1;
+                setThreads((prev) =>
+                  prev.map((t) =>
+                    t.id === threadId
+                      ? {
+                          ...t,
+                          messages: t.messages.map((m) => (m.id === pendingId ? persistedMsg : m)),
+                        }
+                      : t
+                  )
+                );
+              }
+              await persistMessageToD1(persistedMsg);
             }
-            persistMessageToD1(outgoingMsg);
       };
       const undoOptimistic = () => {
         setThreads((prev) =>
@@ -1807,8 +2182,17 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ? gmailRelayBody(signedBody, targetInbox.email, targetInbox.name)
           : signedBody;
 
+      const parsedToAddresses = splitRecipientAddresses(params.toAddress);
+      const toEntries = parsedToAddresses.length > 0
+        ? parsedToAddresses.map((addr, idx) => ({
+            name: idx === 0 && parsedToAddresses.length === 1 && params.toName ? params.toName : addr,
+            address: addr,
+          }))
+        : [{ name: params.toName || params.toAddress, address: params.toAddress }];
+      const pendingNewMsgId = `msg-pending-${Date.now()}`;
+
       const newMsg: Message = {
-        id: `msg-pending-${Date.now()}`,
+        id: pendingNewMsgId,
         threadId,
         inboxId: params.fromInboxId,
         projectId: params.projectId,
@@ -1818,7 +2202,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           name: targetInbox?.name || 'You',
           address: fromEmail || 'me',
         },
-        to: [{ name: params.toName || params.toAddress, address: params.toAddress }],
+        to: toEntries,
         cc: params.cc,
         bcc: params.bcc,
         subject: params.subject,
@@ -1839,7 +2223,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         snippet: `You: ${params.body.slice(0, 80)}...`,
         participants: [
           { name: targetInbox?.name || 'You', address: targetInbox?.email || 'me' },
-          { name: params.toName || params.toAddress, address: params.toAddress },
+          ...toEntries,
         ],
         lastMessageTimestamp: timestamp,
         messageCount: 1,
@@ -1850,19 +2234,23 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         messages: [newMsg],
       };
 
+      mailGenerationRef.current += 1;
       setThreads((prev) => [newThread, ...prev]);
-      setSelectedProjectId(params.projectId);
-      setSelectedThreadId(threadId);
+      if (!params.immediate) {
+        setSelectedProjectId(params.projectId);
+        setSelectedThreadId(threadId);
+      }
 
       const dispatch = async () => {
             if (pwd || targetInbox?.hasAppPassword || sendsFromDomain) {
               const isZoho = targetInbox?.channel === 'zoho' || (targetInbox?.email || '').toLowerCase().includes('zoho');
+              const zohoHost = targetInbox?.zohoRegion ? `smtp.zoho.${targetInbox.zohoRegion}` : 'smtp.zoho.com';
               const sent = await sendLiveMailMessage({
                 email: targetInbox!.email,
                 appPassword: sendsFromDomain ? undefined : pwd,
-                smtpHost: sendsFromDomain ? undefined : targetInbox?.smtpHost || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com'),
+                smtpHost: sendsFromDomain ? undefined : targetInbox?.smtpHost || (isZoho ? zohoHost : 'smtp.gmail.com'),
                 smtpPort: sendsFromDomain ? undefined : targetInbox?.smtpPort || 465,
-                to: params.toAddress,
+                to: parsedToAddresses.length > 0 ? parsedToAddresses : params.toAddress,
                 cc: params.cc,
                 bcc: params.bcc,
                 subject: params.subject,
@@ -1877,9 +2265,24 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               if (sent.rejected?.length) {
                 setSyncError(`Sent, but the provider refused: ${sent.rejected.join(', ')}`);
               }
+              if (sent.messageId) {
+                mailGenerationRef.current += 1;
+                setThreads((prev) =>
+                  prev.map((t) =>
+                    t.id === threadId
+                      ? {
+                          ...t,
+                          messages: t.messages.map((m) =>
+                            m.id === pendingNewMsgId ? { ...m, id: sent.messageId!, messageId: sent.messageId } : m
+                          ),
+                        }
+                      : t
+                  )
+                );
+              }
             } else {
-              await sendGmailEmail({
-                toAddress: params.toAddress,
+              const sent = await sendGmailEmail({
+                toAddress: parsedToAddresses.length > 0 ? parsedToAddresses.join(', ') : params.toAddress,
                 subject: params.subject,
                 bodyText: bodyToSend,
                 html: signedHtml,
@@ -1889,8 +2292,23 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 bcc: params.bcc,
                 attachments: realAttachments,
               });
+              const realThreadId = sent?.threadId ? `gmail-thread-${sent.threadId}` : threadId;
+              const realMsgId = sent?.id ? `gmail-${sent.id}` : pendingNewMsgId;
+              const finalMsg: Message = { ...newMsg, id: realMsgId, threadId: realThreadId, messageId: sent?.id || newMsg.messageId };
+              const finalThread: Thread = { ...newThread, id: realThreadId, messages: [finalMsg] };
+              if (realThreadId !== threadId || realMsgId !== pendingNewMsgId) {
+                mailGenerationRef.current += 1;
+                setThreads((prev) => prev.map((t) => (t.id === threadId ? finalThread : t)));
+                if (!params.immediate) {
+                  setSelectedThreadId((curr) => (curr === threadId ? realThreadId : curr));
+                }
+              }
+              await fetch('/api/import/batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ threads: [finalThread], notify: false }),
+              }).catch(() => persistMessageToD1(finalMsg));
             }
-            persistMessageToD1(newMsg);
       };
       if (params.immediate) {
         try {
@@ -1954,20 +2372,12 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Update an existing project (custom name, description, color) with D1 persistence
   const updateProject = useCallback(
     async (projectId: string, updates: Partial<Project>) => {
-      setProjects((prev) =>
-        prev.map((p) => {
-          if (p.id === projectId) {
-            const updated = { ...p, ...updates };
-            fetch(`/api/projects/${projectId}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(updates),
-            }).catch((err) => console.warn('D1 project update error:', err));
-            return updated;
-          }
-          return p;
-        })
-      );
+      setProjects((prev) => prev.map((p) => (p.id === projectId ? { ...p, ...updates } : p)));
+      fetch(`/api/projects/${projectId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      }).catch((err) => console.warn('D1 project update error:', err));
     },
     []
   );
@@ -1975,19 +2385,22 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   // Delete an existing project and cascade its inboxes and threads
   const deleteProject = useCallback(
     async (projectId: string) => {
+      const removedInboxIds = new Set(
+        inboxesRef.current.filter((i) => i.projectId === projectId).map((i) => i.id)
+      );
+      mailGenerationRef.current += 1;
       setProjects((prev) => prev.filter((p) => p.id !== projectId));
       setInboxes((prev) => prev.filter((i) => i.projectId !== projectId));
       setThreads((prev) => prev.filter((t) => t.projectId !== projectId));
       setSelectedProjectId((curr) => (curr === projectId ? 'all' : curr));
-      setSelectedThreadId((curr) => {
-        return null;
-      });
+      setSelectedInboxId((curr) => (removedInboxIds.has(curr) ? 'all' : curr));
+      setSelectedThreadId(null);
 
       fetch(`/api/projects/${projectId}`, {
         method: 'DELETE',
       }).catch((err) => console.warn('D1 project delete error:', err));
     },
-    []
+    [setSelectedThreadId]
   );
 
   const removeSampleWorkspaces = useCallback(() => {
@@ -2022,6 +2435,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const badgeColors: Record<ChannelType, string> = {
         gmail: '#EF4444',
         zoho: '#F59E0B',
+        cloudflare: '#F97316',
         whatsapp: '#10B981',
         instagram: '#EC4899',
         facebook: '#3B82F6',
@@ -2085,29 +2499,26 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const updateInbox = useCallback((inboxId: string, updates: Partial<InboxAccount>) => {
-    if (typeof updates.signature === 'string') {
-      setInboxSignature(inboxId, updates.signature);
+    if ('signature' in updates) {
+      setInboxSignature(inboxId, updates.signature || '');
     }
-    setInboxes((prev) =>
-      prev.map((i) => {
-        if (i.id === inboxId) {
-          const updated = { ...i, ...updates };
-          fetch(`/api/inboxes/${inboxId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(updates),
-          }).catch(() => {
-            fetch('/api/inboxes', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(updated),
-            }).catch(() => {});
-          });
-          return updated;
-        }
-        return i;
-      })
-    );
+    const existing = inboxesRef.current.find((i) => i.id === inboxId);
+    const updated = existing ? { ...existing, ...updates } : null;
+    setInboxes((prev) => prev.map((i) => (i.id === inboxId ? { ...i, ...updates } : i)));
+
+    fetch(`/api/inboxes/${inboxId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    }).catch(() => {
+      if (updated) {
+        fetch('/api/inboxes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updated),
+        }).catch(() => {});
+      }
+    });
 
     // If projectId changed, sync project.inboxIds
     if (updates.projectId) {
@@ -2127,6 +2538,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const removeInbox = useCallback((inboxId: string) => {
     setInboxes((prev) => prev.filter((i) => i.id !== inboxId));
+    setSelectedInboxId((curr) => (curr === inboxId ? 'all' : curr));
     setProjects((prev) =>
       prev.map((p) => ({
         ...p,
@@ -2138,9 +2550,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Update thread (custom subject/title, tags, projectId)
   const updateThread = useCallback(async (threadId: string, updates: Partial<Thread>) => {
-    if (updates.projectId) {
-      mailGenerationRef.current += 1;
-    }
+    mailGenerationRef.current += 1;
     setThreads((prev) =>
       prev.map((t) => {
         if (t.id === threadId) {
@@ -2148,17 +2558,16 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             updates.projectId && Array.isArray(t.messages)
               ? t.messages.map((m) => ({ ...m, projectId: updates.projectId! }))
               : t.messages;
-          const updated = { ...t, ...updates, messages: nextMessages };
-          fetch(`/api/threads/${threadId}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(updates),
-          }).catch((err) => console.warn('D1 thread update error:', err));
-          return updated;
+          return { ...t, ...updates, messages: nextMessages };
         }
         return t;
       })
     );
+    fetch(`/api/threads/${threadId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    }).catch((err) => console.warn('D1 thread update error:', err));
   }, []);
 
   const moveThreadsToProject = useCallback(
@@ -2215,6 +2624,45 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const projectLabel = targetProject?.name || 'project';
       const count = new Set(threadIds).size;
+      const primaryInbound = snapshots[0]?.messages?.find((m) => !m.isOutgoing) || snapshots[0]?.messages?.[0];
+      const senderAddr = (primaryInbound?.from?.address || snapshots[0]?.participants?.[0]?.address || '').trim().toLowerCase();
+      const secondaryAction =
+        count === 1 && senderAddr && senderAddr.includes('@')
+          ? {
+              actionLabel: `Always route ${senderAddr.split('@')[0]} here`,
+              onAction: () => {
+                fetch('/api/routing-rules', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    matchType: 'sender',
+                    matchValue: senderAddr,
+                    targetProjectId,
+                    applyRetroactively: true,
+                  }),
+                })
+                  .then((r) => r.json().catch(() => ({})))
+                  .then((data: any) => {
+                    if (Array.isArray(data?.movedThreadIds) && data.movedThreadIds.length > 0) {
+                      const movedSet = new Set<string>(data.movedThreadIds);
+                      mailGenerationRef.current += 1;
+                      setThreads((prev) =>
+                        prev.map((t) =>
+                          movedSet.has(t.id)
+                            ? {
+                                ...t,
+                                projectId: targetProjectId,
+                                messages: (t.messages || []).map((m) => ({ ...m, projectId: targetProjectId })),
+                              }
+                            : t
+                        )
+                      );
+                    }
+                  })
+                  .catch(() => {});
+              },
+            }
+          : undefined;
       armUndo(
         count === 1
           ? `Moved conversation to ${projectLabel}`
@@ -2234,7 +2682,8 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           );
           persistMove(snapshots.map((s) => ({ id: s.id, projectId: s.projectId })));
         },
-        () => {}
+        () => {},
+        secondaryAction
       );
     },
     [projects, selectedInboxId, armUndo]
@@ -2248,17 +2697,68 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const reviewThreadSpam = useCallback(async (threadId: string, spamStatus: 'suspected' | 'not_spam') => {
-    const response = await fetch(`/api/threads/${encodeURIComponent(threadId)}/spam-review`, {
-      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ spamStatus }),
+    const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
+    const idSet = new Set(ids);
+    const primaryResp = await fetch(`/api/threads/${encodeURIComponent(threadId)}/spam-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spamStatus }),
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.success) throw new Error(data.error || 'Could not save your review. Sign in again or retry.');
-    setThreads(previous => previous.map(thread => thread.id === threadId ? {
-      ...thread, spamStatus:data.spamStatus,spamReviewedAt:data.spamReviewedAt,
-      isArchived:spamStatus === 'not_spam' ? false : thread.isArchived,
-    } : thread));
-    if (spamStatus === 'not_spam') { clearSnooze(threadId); setNowTick(Date.now()); }
-  }, []);
+    const data = await primaryResp.json().catch(() => ({}));
+    if (!primaryResp.ok || !data.success) throw new Error(data.error || 'Could not save your review. Sign in again or retry.');
+    // Sync any cross-inbox sibling copies as well
+    for (const id of idSet) {
+      if (id === threadId) continue;
+      fetch(`/api/threads/${encodeURIComponent(id)}/spam-review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ spamStatus }),
+      }).catch(() => {});
+    }
+    mailGenerationRef.current += 1;
+    setThreads((previous) =>
+      previous.map((thread) =>
+        idSet.has(thread.id)
+          ? {
+              ...thread,
+              spamStatus: data.spamStatus,
+              spamReviewedAt: data.spamReviewedAt,
+              isArchived: spamStatus === 'not_spam' ? false : thread.isArchived,
+            }
+          : thread
+      )
+    );
+    if (spamStatus === 'not_spam') {
+      for (const id of idSet) clearSnooze(id);
+      setNowTick(Date.now());
+    }
+  }, [selectedInboxId]);
+
+  const triageThread = useCallback(
+    async (threadId: string, forceFresh = false): Promise<{ success: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/clef/triage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ threadId, forceFresh }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.decision) {
+          return { success: false, error: data.error || 'AI triage is unavailable right now.' };
+        }
+        const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
+        const idSet = new Set(ids);
+        mailGenerationRef.current += 1;
+        setThreads((prev) =>
+          prev.map((t) => (idSet.has(t.id) ? { ...t, decision: data.decision } : t))
+        );
+        return { success: true };
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'AI triage failed.' };
+      }
+    },
+    [selectedInboxId]
+  );
 
   const setThreadStream = useCallback(
     async (threadId: string, stream: 'primary' | 'feed' | 'paper_trail') => {
@@ -2289,21 +2789,46 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const snoozeThread = useCallback((threadId: string, durationMs: number) => {
-    snoozeFor(threadId, durationMs);
+    const untilIso = new Date(Date.now() + durationMs).toISOString();
+    const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
+    for (const id of ids) {
+      snoozeFor(id, durationMs);
+      fetch(`/api/threads/${encodeURIComponent(id)}/snooze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snoozedUntil: untilIso }),
+      }).catch(() => {});
+    }
     setNowTick(Date.now());
-    setSelectedThreadId((curr) => (curr === threadId ? null : curr));
-  }, []);
+    setSelectedThreadId((curr) => (curr && ids.includes(curr) ? null : curr));
+  }, [selectedInboxId, setSelectedThreadId]);
 
   const snoozeThreadUntil = useCallback((threadId: string, untilIso: string) => {
-    snoozeUntil(threadId, untilIso);
+    const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
+    for (const id of ids) {
+      snoozeUntil(id, untilIso);
+      fetch(`/api/threads/${encodeURIComponent(id)}/snooze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snoozedUntil: untilIso }),
+      }).catch(() => {});
+    }
     setNowTick(Date.now());
-    setSelectedThreadId((curr) => (curr === threadId ? null : curr));
-  }, []);
+    setSelectedThreadId((curr) => (curr && ids.includes(curr) ? null : curr));
+  }, [selectedInboxId, setSelectedThreadId]);
 
   const unsnoozeThread = useCallback((threadId: string) => {
-    clearSnooze(threadId);
+    const ids = selectedInboxId === 'all' ? (threadMemberIdsMapRef.current.get(threadId) || [threadId]) : [threadId];
+    for (const id of ids) {
+      clearSnooze(id);
+      fetch(`/api/threads/${encodeURIComponent(id)}/snooze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snoozedUntil: null }),
+      }).catch(() => {});
+    }
     setNowTick(Date.now());
-  }, []);
+  }, [selectedInboxId]);
 
   const getThreadSnoozeUntil = useCallback((threadId: string) => readSnoozeUntil(threadId), [nowTick]);
 
@@ -2358,7 +2883,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ? `\n\n---------- Forwarded message ----------\nFrom: ${last.from.name} <${last.from.address}>\nDate: ${new Date(last.timestamp).toLocaleString()}\nSubject: ${thread.subject}\n\n${last.bodyText || ''}`
         : '';
       const forwardHtml = last
-        ? `<br><br><div style="border-left: 2px solid #cbd5e1; padding-left: 12px; color: #475569; margin-top: 16px;"><p style="font-weight: 600; margin-bottom: 4px;">---------- Forwarded message ----------</p><p style="margin: 0 0 4px 0;"><b>From:</b> ${last.from.name} &lt;${last.from.address}&gt;</p><p style="margin: 0 0 4px 0;"><b>Date:</b> ${new Date(last.timestamp).toLocaleString()}</p><p style="margin: 0 0 12px 0;"><b>Subject:</b> ${thread.subject}</p>${last.bodyHtml || (last.bodyText ? `<p>${last.bodyText.replace(/\n/g, '<br>')}</p>` : '')}</div>`
+        ? `<br><br><div style="border-left: 2px solid #cbd5e1; padding-left: 12px; color: #475569; margin-top: 16px;"><p style="font-weight: 600; margin-bottom: 4px;">---------- Forwarded message ----------</p><p style="margin: 0 0 4px 0;"><b>From:</b> ${escapeHtml(last.from?.name || '')} &lt;${escapeHtml(last.from?.address || '')}&gt;</p><p style="margin: 0 0 4px 0;"><b>Date:</b> ${escapeHtml(new Date(last.timestamp).toLocaleString())}</p><p style="margin: 0 0 12px 0;"><b>Subject:</b> ${escapeHtml(thread.subject || '')}</p>${last.bodyHtml ? sanitizeEmailHtml(last.bodyHtml).cleanHtml : last.bodyText ? `<p>${escapeHtml(last.bodyText).replace(/\n/g, '<br>')}</p>` : ''}</div>`
         : '';
       setForwardPrefill({
         projectId: thread.projectId,
@@ -2507,8 +3032,11 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setSelectedInboxId('all');
     setSelectedRole('all');
     setSearchQuery('');
-    const thread = threads.find((item) => item.id === threadId);
-    if (thread && getSpamStatus(thread) === 'suspected') {
+    const thread = threadsRef.current.find((item) => item.id === threadId);
+    if (thread && isThreadTrashed(thread)) {
+      setViewFilter('trash');
+      setActiveStream('all');
+    } else if (thread && getSpamStatus(thread) === 'suspected') {
       setViewFilter('spam');
       setActiveStream('all');
     } else {
@@ -2516,11 +3044,21 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setViewFilter('all');
     }
     setSelectedThreadId(threadId);
-  }, [threads]);
+  }, [setSearchQuery, setSelectedThreadId]);
 
   useEffect(() => {
-    const threadId = new URLSearchParams(window.location.search).get('thread');
-    if (threadId) openAlertThread(threadId);
+    const params = new URLSearchParams(window.location.search);
+    const threadId = params.get('thread');
+    if (threadId) {
+      openAlertThread(threadId);
+      // Remove ?thread= from URL (unless popped out) so re-renders or refreshes don't lock the user back onto it
+      if (params.get('popout') !== 'true') {
+        params.delete('thread');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    }
     const onMessage = (event: MessageEvent) => {
       if (event.data?.type === 'open-thread' && typeof event.data.threadId === 'string') {
         openAlertThread(event.data.threadId);
@@ -2670,7 +3208,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const scheduleReply = useCallback((item: ScheduledReply & { sendAt: string }) => {
     const preview = (item.text || 'Scheduled reply').replace(/\s+/g, ' ').trim().slice(0, 90);
-    const saved = enqueueScheduled({
+    const entry: ScheduledMail = {
       id: `sched-${Date.now()}`,
       sendAt: item.sendAt,
       kind: 'reply',
@@ -2678,15 +3216,22 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       preview,
       toLabel: (item.to || []).join(', ') || 'Reply',
       reply: item,
-    });
+    };
+    const saved = enqueueScheduled(entry);
     if (!saved.ok) return saved;
     rememberScheduled(saved.items);
+    // Also persist to D1 so Cloudflare Cron delivers it even if the browser is closed
+    fetch('/api/scheduled', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entry),
+    }).catch(() => {});
     return { ok: true };
   }, [rememberScheduled]);
 
   const scheduleNewMessage = useCallback((item: ScheduledNewMessage & { sendAt: string }) => {
     const preview = (item.body || 'Scheduled message').replace(/\s+/g, ' ').trim().slice(0, 90);
-    const saved = enqueueScheduled({
+    const entry: ScheduledMail = {
       id: `sched-${Date.now()}`,
       sendAt: item.sendAt,
       kind: 'new',
@@ -2694,9 +3239,15 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       preview,
       toLabel: item.toName || item.toAddress,
       message: item,
-    });
+    };
+    const saved = enqueueScheduled(entry);
     if (!saved.ok) return saved;
     rememberScheduled(saved.items);
+    fetch('/api/scheduled', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entry),
+    }).catch(() => {});
     return { ok: true };
   }, [rememberScheduled]);
 
@@ -2704,6 +3255,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const next = loadScheduledMail().filter((item) => item.id !== id);
     saveScheduledMail(next);
     setScheduledMail(next);
+    fetch(`/api/scheduled/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
   }, []);
 
   const deliverScheduled = useCallback(async (item: ScheduledMail) => {
@@ -2735,7 +3287,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     let cancelled = false;
-    const flush = async () => {
+    const runFlush = async () => {
       if (scheduledFlushRef.current) return;
       const due = dueScheduled(loadScheduledMail());
       if (!due.length) return;
@@ -2743,155 +3295,297 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       try {
         for (const item of due) {
           if (cancelled) return;
-          const attempted = loadScheduledMail().map((entry) => (
-            entry.id === item.id ? { ...entry, attemptAt: new Date().toISOString() } : entry
-          ));
+          // Re-check storage right before sending in case another tab already sent or cancelled it
+          const current = loadScheduledMail().find((entry) => entry.id === item.id);
+          if (!current) continue;
+          const nextAttempts = (current.attempts ?? 0) + 1;
+          const attempted = loadScheduledMail().map((entry) =>
+            entry.id === item.id
+              ? { ...entry, attemptAt: new Date().toISOString(), attempts: nextAttempts }
+              : entry
+          );
           saveScheduledMail(attempted);
-          const result = await deliverScheduled(item);
+          setScheduledMail(attempted);
+          const result = await deliverScheduled(current);
           if (cancelled) return;
           if (result.success) {
             const next = loadScheduledMail().filter((entry) => entry.id !== item.id);
             saveScheduledMail(next);
             setScheduledMail(next);
           } else {
-            const next = loadScheduledMail().map((entry) => (
+            const next = loadScheduledMail().map((entry) =>
               entry.id === item.id ? { ...entry, error: result.error || 'Could not send' } : entry
-            ));
+            );
             saveScheduledMail(next);
             setScheduledMail(next);
-            setSyncError(result.error || 'A scheduled email could not be sent. It will try again.');
+            setSyncError(
+              nextAttempts >= 5
+                ? `Scheduled email "${current.subject}" failed after 5 attempts: ${result.error || 'Could not send'}`
+                : result.error || 'A scheduled email could not be sent. It will try again.'
+            );
           }
         }
       } finally {
         scheduledFlushRef.current = false;
       }
     };
-    void flush();
-    const timer = window.setInterval(() => void flush(), 20000);
+    const flush = () => {
+      const locks = typeof navigator !== 'undefined' ? (navigator as any).locks : null;
+      if (locks && typeof locks.request === 'function') {
+        void locks.request('projectinbox_scheduled_flush', { ifAvailable: true }, async (lock: unknown) => {
+          if (!lock) return;
+          await runFlush();
+        });
+      } else {
+        void runFlush();
+      }
+    };
+    flush();
+    const timer = window.setInterval(flush, 20000);
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void flush();
+      if (document.visibilityState === 'visible') flush();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === SCHEDULED_STORAGE_KEY) {
+        setScheduledMail(loadScheduledMail());
+      }
     };
     document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('storage', onStorage);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('storage', onStorage);
     };
   }, [deliverScheduled]);
 
+  const contextValue = useMemo<InboxContextType>(
+    () => ({
+      projects,
+      inboxes: inboxesWithUnread,
+      threads,
+      selectedProjectId,
+      selectedInboxId,
+      selectedRole,
+      selectedThreadId,
+      viewFilter,
+      searchQuery,
+      isSyncing,
+      isLoadingMail: !isLoaded,
+      lastSyncTime,
+      syncError,
+      googleUser,
+      isGoogleConnected,
+      isGoogleConnecting,
+      connectGoogleAccount,
+      disconnectGoogleAccount,
+      zohoWebhookUrl,
+      setSelectedProjectId: handleSelectProject,
+      setSelectedInboxId,
+      selectMailbox,
+      setSelectedRole,
+      setSelectedThreadId,
+      setViewFilter,
+      activeStream,
+      setActiveStream,
+      setThreadStream,
+      streamCounts,
+      setSearchQuery,
+      markThreadRead,
+      markThreadsRead,
+      toggleStar,
+      starThreads,
+      toggleArchive,
+      archiveThreads,
+      deleteThread,
+      deleteThreads,
+      emptyTrash,
+      restoreThread,
+      restoreThreads,
+      selectionMode,
+      selectedThreadIds,
+      setSelectionMode,
+      toggleThreadSelection,
+      replaceThreadSelection,
+      clearThreadSelection,
+      sendReply,
+      sendNewMessage,
+      scheduledMail,
+      scheduleReply,
+      scheduleNewMessage,
+      cancelScheduled,
+      sendScheduledNow,
+      addProject,
+      updateProject,
+      deleteProject,
+      editingProject,
+      setEditingProject,
+      editingInbox,
+      setEditingInbox,
+      updateThread,
+      moveThreadToProject,
+      moveThreadsToProject,
+      reviewThreadSpam,
+      triageThread,
+      addInbox,
+      updateInbox,
+      removeInbox,
+      syncAllInboxes,
+      simulateIncomingMessage,
+      snoozeThread,
+      snoozeThreadUntil,
+      unsnoozeThread,
+      getThreadSnoozeUntil,
+      canSendFromInbox,
+      gmailSendAs,
+      canSendAsInbox,
+      refreshGmailSendAs,
+      requestReply,
+      replyRequest,
+      replyFocusToken,
+      replyTargetMessage,
+      forwardPrefill,
+      startForward,
+      clearForwardPrefill,
+      composePrefill,
+      openComposeToContact,
+      clearComposePrefill,
+      contacts,
+      followUps,
+      addFollowUpItems,
+      toggleFollowUpItem,
+      notificationsEnabled,
+      phoneAlertsOn,
+      notificationHint,
+      enableNotifications,
+      retryBackgroundAlerts,
+      disableNotifications,
+      hasSampleData,
+      removeSampleWorkspaces,
+      importBatchThreads,
+      logout: handleLogout,
+      activeProject,
+      activeThread,
+      projectInboxes: visibleProjectInboxes,
+      filteredThreads,
+      totalUnreadCount,
+      selectAdjacentThread,
+      unifiedThreads,
+      undoToast,
+      undoLastAction,
+    }),
+    [
+      projects,
+      inboxesWithUnread,
+      threads,
+      selectedProjectId,
+      selectedInboxId,
+      selectedRole,
+      selectedThreadId,
+      viewFilter,
+      searchQuery,
+      isSyncing,
+      isLoaded,
+      lastSyncTime,
+      syncError,
+      googleUser,
+      isGoogleConnected,
+      isGoogleConnecting,
+      connectGoogleAccount,
+      disconnectGoogleAccount,
+      zohoWebhookUrl,
+      handleSelectProject,
+      selectMailbox,
+      setSelectedThreadId,
+      activeStream,
+      setThreadStream,
+      streamCounts,
+      setSearchQuery,
+      markThreadRead,
+      markThreadsRead,
+      toggleStar,
+      starThreads,
+      toggleArchive,
+      archiveThreads,
+      deleteThread,
+      deleteThreads,
+      emptyTrash,
+      restoreThread,
+      restoreThreads,
+      selectionMode,
+      selectedThreadIds,
+      setSelectionMode,
+      toggleThreadSelection,
+      replaceThreadSelection,
+      clearThreadSelection,
+      sendReply,
+      sendNewMessage,
+      scheduledMail,
+      scheduleReply,
+      scheduleNewMessage,
+      cancelScheduled,
+      sendScheduledNow,
+      addProject,
+      updateProject,
+      deleteProject,
+      editingProject,
+      editingInbox,
+      updateThread,
+      moveThreadToProject,
+      moveThreadsToProject,
+      reviewThreadSpam,
+      triageThread,
+      addInbox,
+      updateInbox,
+      removeInbox,
+      syncAllInboxes,
+      simulateIncomingMessage,
+      snoozeThread,
+      snoozeThreadUntil,
+      unsnoozeThread,
+      getThreadSnoozeUntil,
+      canSendFromInbox,
+      gmailSendAs,
+      canSendAsInbox,
+      refreshGmailSendAs,
+      requestReply,
+      replyRequest,
+      replyFocusToken,
+      replyTargetMessage,
+      forwardPrefill,
+      startForward,
+      clearForwardPrefill,
+      composePrefill,
+      openComposeToContact,
+      clearComposePrefill,
+      contacts,
+      followUps,
+      addFollowUpItems,
+      toggleFollowUpItem,
+      notificationsEnabled,
+      phoneAlertsOn,
+      notificationHint,
+      enableNotifications,
+      retryBackgroundAlerts,
+      disableNotifications,
+      hasSampleData,
+      removeSampleWorkspaces,
+      importBatchThreads,
+      activeProject,
+      activeThread,
+      visibleProjectInboxes,
+      filteredThreads,
+      totalUnreadCount,
+      selectAdjacentThread,
+      unifiedThreads,
+      undoToast,
+      undoLastAction,
+    ]
+  );
+
   return (
-    <InboxContext.Provider
-      value={{
-        projects,
-        inboxes: inboxesWithUnread,
-        threads,
-        selectedProjectId,
-        selectedInboxId,
-        selectedRole,
-        selectedThreadId,
-        viewFilter,
-        searchQuery,
-        isSyncing,
-        isLoadingMail: !isLoaded,
-        lastSyncTime,
-        syncError,
-        googleUser,
-        isGoogleConnected,
-        isGoogleConnecting,
-        connectGoogleAccount,
-        disconnectGoogleAccount,
-        zohoWebhookUrl,
-        setSelectedProjectId: handleSelectProject,
-        setSelectedInboxId,
-        selectMailbox,
-        setSelectedRole,
-        setSelectedThreadId,
-        setViewFilter,
-        activeStream,
-        setActiveStream,
-        setThreadStream,
-        streamCounts,
-        setSearchQuery,
-        markThreadRead,
-        markThreadsRead,
-        toggleStar,
-        starThreads,
-        toggleArchive,
-        archiveThreads,
-        deleteThread,
-        deleteThreads,
-        selectionMode,
-        selectedThreadIds,
-        setSelectionMode,
-        toggleThreadSelection,
-        replaceThreadSelection,
-        clearThreadSelection,
-        sendReply,
-        sendNewMessage,
-        scheduledMail,
-        scheduleReply,
-        scheduleNewMessage,
-        cancelScheduled,
-        sendScheduledNow,
-        addProject,
-        updateProject,
-        deleteProject,
-        editingProject,
-        setEditingProject,
-        editingInbox,
-        setEditingInbox,
-        updateThread,
-        moveThreadToProject,
-        moveThreadsToProject,
-        reviewThreadSpam,
-        addInbox,
-        updateInbox,
-        removeInbox,
-        syncAllInboxes,
-        simulateIncomingMessage,
-        snoozeThread,
-        snoozeThreadUntil,
-        unsnoozeThread,
-        getThreadSnoozeUntil,
-        canSendFromInbox,
-        gmailSendAs,
-        canSendAsInbox,
-        refreshGmailSendAs,
-        requestReply,
-        replyRequest,
-        replyFocusToken,
-        replyTargetMessage,
-        forwardPrefill,
-        startForward,
-        clearForwardPrefill,
-        composePrefill,
-        openComposeToContact,
-        clearComposePrefill,
-        contacts,
-        followUps,
-        addFollowUpItems,
-        toggleFollowUpItem,
-        notificationsEnabled,
-        phoneAlertsOn,
-        notificationHint,
-        enableNotifications,
-        retryBackgroundAlerts,
-        disableNotifications,
-        hasSampleData,
-        removeSampleWorkspaces,
-        importBatchThreads,
-        logout: handleLogout,
-        activeProject,
-        activeThread,
-        projectInboxes: visibleProjectInboxes,
-        filteredThreads,
-        totalUnreadCount,
-        selectAdjacentThread,
-        unifiedThreads,
-        undoToast,
-        undoLastAction,
-      }}
-    >
+    <InboxContext.Provider value={contextValue}>
       {children}
     </InboxContext.Provider>
   );

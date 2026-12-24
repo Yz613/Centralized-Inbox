@@ -14,7 +14,22 @@ export interface ParseArchiveOptions {
   inboxId: string;
   channel?: ChannelType;
   inboxRole?: InboxRole;
+  ownEmails?: string[];
   onProgress?: (progress: ImportProgress) => void;
+}
+
+/** Parse Google Takeout X-Gmail-Labels header into normalized label tokens. */
+export function parseGmailLabelsHeader(headers?: { key?: string; value?: string }[]): Set<string> {
+  const labels = new Set<string>();
+  if (!Array.isArray(headers)) return labels;
+  for (const h of headers) {
+    if ((h.key || '').toLowerCase() !== 'x-gmail-labels') continue;
+    for (const part of String(h.value || '').split(',')) {
+      const token = part.trim().replace(/^"|"$/g, '').toLowerCase();
+      if (token) labels.add(token);
+    }
+  }
+  return labels;
 }
 
 export interface ParseResult {
@@ -74,7 +89,8 @@ export async function parseEmailArchive(
   file: File,
   options: ParseArchiveOptions
 ): Promise<ParseResult> {
-  const { projectId, inboxId, channel = 'gmail', inboxRole = 'general', onProgress } = options;
+  const { projectId, inboxId, channel = 'gmail', inboxRole = 'general', ownEmails = [], onProgress } = options;
+  const ownEmailSet = new Set(ownEmails.map((e) => e.trim().toLowerCase()).filter(Boolean));
 
   const rawMessages: string[] = [];
   let archiveType = 'Unknown Archive';
@@ -168,6 +184,7 @@ export async function parseEmailArchive(
 
   // Parse RFC 822 MIME messages using PostalMime
   const parsedMessages: Message[] = [];
+  const messageLabelsById = new Map<string, Set<string>>();
   const totalRaw = rawMessages.length;
 
   for (let i = 0; i < totalRaw; i++) {
@@ -179,7 +196,8 @@ export async function parseEmailArchive(
     try {
       const parsed = await PostalMime.parse(raw);
       const msgId = parsed.messageId || `<import-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}@unified.hub>`;
-      const timestamp = parsed.date ? new Date(parsed.date).toISOString() : new Date().toISOString();
+      const parsedMs = parsed.date ? Date.parse(parsed.date) : NaN;
+      const timestamp = Number.isFinite(parsedMs) ? new Date(parsedMs).toISOString() : new Date().toISOString();
 
       const fromObj = {
         name: parsed.from?.name || (parsed.from?.address ? parsed.from.address.split('@')[0] : 'Unknown Sender'),
@@ -203,8 +221,10 @@ export async function parseEmailArchive(
         : undefined;
 
       const references = Array.isArray(parsed.references)
-        ? parsed.references
-        : (parsed.references ? [parsed.references] : undefined);
+        ? parsed.references.flatMap((r) => String(r).match(/<[^>]+>/g) || [String(r).trim()]).filter(Boolean)
+        : (typeof parsed.references === 'string'
+            ? parsed.references.match(/<[^>]+>/g) || parsed.references.split(/\s+/).filter(Boolean)
+            : undefined);
 
       const getAttSize = (content: any): string => {
         if (!content) return '1 KB';
@@ -265,8 +285,17 @@ export async function parseEmailArchive(
         };
       });
 
+      const gmailLabels = parseGmailLabelsHeader(parsed.headers as any);
+      const isOutgoing =
+        gmailLabels.has('sent') ||
+        Boolean(fromObj.address && ownEmailSet.has(fromObj.address.trim().toLowerCase()));
+      const internalMsgId = `msg-imp-${Date.now()}-${i}`;
+      if (gmailLabels.size > 0) {
+        messageLabelsById.set(internalMsgId, gmailLabels);
+      }
+
       parsedMessages.push({
-        id: `msg-imp-${Date.now()}-${i}`,
+        id: internalMsgId,
         threadId: '', // Will be assigned during thread reconstruction
         inboxId,
         projectId,
@@ -280,7 +309,7 @@ export async function parseEmailArchive(
         bodyText: parsed.text || (parsed.html ? parsed.html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() : ''),
         bodyHtml: parsed.html || undefined,
         timestamp,
-        isOutgoing: false,
+        isOutgoing,
         messageId: msgId,
         inReplyTo: parsed.inReplyTo || undefined,
         references,
@@ -456,6 +485,37 @@ export async function parseEmailArchive(
       .trim()
       .slice(0, 150);
 
+    // Inspect X-Gmail-Labels across the thread so Takeout Trash, Spam, Sent, Starred, and Archived land accurately
+    const allLabels = new Set<string>();
+    for (const m of msgs) {
+      const mLabels = messageLabelsById.get(m.id);
+      if (mLabels) {
+        for (const l of mLabels) allLabels.add(l);
+      }
+    }
+    const hasLabels = allLabels.size > 0;
+    const allTrashed =
+      hasLabels &&
+      msgs.every((m) => {
+        const l = messageLabelsById.get(m.id);
+        return Boolean(l && (l.has('trash') || l.has('deleted')));
+      });
+    const isSpam = allLabels.has('spam') || allLabels.has('junk');
+    const isStarred = allLabels.has('starred');
+    const isUnread = allLabels.has('unread');
+    const hasSent = allLabels.has('sent') || msgs.some((m) => m.isOutgoing);
+    const isArchived =
+      hasLabels &&
+      !allLabels.has('inbox') &&
+      !allTrashed &&
+      !isSpam &&
+      !allLabels.has('sent') &&
+      !allLabels.has('draft');
+    const tags = ['ARCHIVE', 'IMPORTED'];
+    if (allTrashed) tags.push('TRASH');
+    if (isSpam) tags.push('SPAM');
+    if (hasSent) tags.push('SENT');
+
     threads.push({
       id: threadId,
       projectId,
@@ -467,10 +527,11 @@ export async function parseEmailArchive(
       participants: Array.from(participantMap.values()),
       lastMessageTimestamp: latestMsg.timestamp,
       messageCount: msgs.length,
-      isRead: true,
-      isStarred: false,
-      isArchived: false,
-      tags: ['ARCHIVE', 'IMPORTED'],
+      isRead: !isUnread,
+      isStarred,
+      isArchived,
+      ...(isSpam ? { spamStatus: 'suspected' as const, spamReason: 'Labeled Spam in imported archive.' } : {}),
+      tags,
       messages: msgs,
     });
   }
