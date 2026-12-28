@@ -3,8 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
-import nodemailer from 'nodemailer';
-import { verifyMailConnection, fetchImapThreads, sendSmtpEmail, parseSkipTags } from './mailService';
+import { verifyMailConnection, fetchImapThreads, sendSmtpEmail, parseSkipTags, createSmtpTransport } from './mailService';
 import { cleanFormatText } from './src/utils/cleanFormatter';
 
 dotenv.config();
@@ -656,16 +655,13 @@ app.post('/api/inbox/zoho/verify-smtp', async (req, res) => {
   const smtpPort = Number(port) || 465;
 
   try {
-    const transporter = nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: smtpPort === 465,
-      auth: {
-        user: email,
-        pass: appPassword,
-      },
-      connectionTimeout: 8000,
-    });
+    const transporter = createSmtpTransport({
+      email,
+      password: appPassword,
+      imapHost: '',
+      smtpHost,
+      smtpPort,
+    }, { connectionTimeout: 8000 });
 
     await transporter.verify();
     return res.json({
@@ -692,14 +688,12 @@ app.post('/api/inbox/zoho/send-smtp', async (req, res) => {
   const smtpPort = Number(port) || 465;
 
   try {
-    const transporter = nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: smtpPort === 465,
-      auth: {
-        user: email,
-        pass: appPassword,
-      },
+    const transporter = createSmtpTransport({
+      email,
+      password: appPassword,
+      imapHost: '',
+      smtpHost,
+      smtpPort,
     });
 
     const info = await transporter.sendMail({
