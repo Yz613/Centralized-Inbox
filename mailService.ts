@@ -7,6 +7,8 @@ import { splitRecipientAddresses } from './src/utils/recipientAddresses';
 import { parseAddress } from './src/utils/contacts';
 import nodemailer from 'nodemailer';
 import { createHash } from 'node:crypto';
+import net from 'node:net';
+import tls from 'node:tls';
 
 export interface MailServerConfig {
   email: string;
@@ -224,16 +226,7 @@ export async function verifyMailConnection(config: MailServerConfig): Promise<Ve
 
   // Test SMTP
   const smtpStart = Date.now();
-  const transporter = nodemailer.createTransport({
-    host: config.smtpHost,
-    port: smtpPort,
-    secure: smtpPort === 465,
-    auth: {
-      user: config.email,
-      pass: config.password,
-    },
-    connectionTimeout: 8000,
-  });
+  const transporter = createSmtpTransport(config, { connectionTimeout: 8000 });
 
   const smtpPromise = (async () => {
     try {
@@ -678,21 +671,82 @@ export function buildSmtpMailOptions(params: SmtpSendParams): Record<string, unk
   return mailOptions;
 }
 
+type SmtpSocketCallback = (
+  err: Error | null,
+  socketOptions: false | { connection: net.Socket; secured?: boolean },
+) => void;
+
+/**
+ * Nodemailer resolves the SMTP hostname and then opens TLS against the bare IP.
+ * On Cloudflare Workers that implicit-TLS IP connect is rejected with
+ * "proxy request failed, cannot connect to the specified address".
+ * Open the socket by hostname instead, and keep certificate checks on that name.
+ */
+export function openSmtpSocketByHostname(
+  host: string,
+  port: number,
+  secure: boolean,
+  callback: SmtpSocketCallback,
+): void {
+  const socket = secure
+    ? tls.connect({
+        host,
+        port,
+        servername: host,
+        rejectUnauthorized: true,
+      })
+    : net.connect({ host, port });
+
+  let settled = false;
+  const succeed = () => {
+    if (settled) return;
+    settled = true;
+    socket.removeListener('error', fail);
+    callback(null, secure ? { connection: socket, secured: true } : { connection: socket });
+  };
+  const fail = (error: Error) => {
+    if (settled) return;
+    settled = true;
+    socket.removeListener(secure ? 'secureConnect' : 'connect', succeed);
+    callback(error, false);
+  };
+
+  socket.once(secure ? 'secureConnect' : 'connect', succeed);
+  socket.once('error', fail);
+}
+
+export function createSmtpTransport(
+  config: MailServerConfig,
+  extra: { connectionTimeout?: number } = {},
+) {
+  const smtpPort = config.smtpPort || 465;
+  const host = config.smtpHost;
+  const secure = smtpPort === 465;
+
+  return nodemailer.createTransport({
+    host,
+    port: smtpPort,
+    secure,
+    auth: {
+      user: config.email,
+      pass: config.password,
+    },
+    tls: {
+      servername: host,
+      rejectUnauthorized: true,
+    },
+    ...(extra.connectionTimeout ? { connectionTimeout: extra.connectionTimeout } : {}),
+    getSocket: (_options, callback) => {
+      openSmtpSocketByHostname(host, smtpPort, secure, callback);
+    },
+  });
+}
+
 /**
  * Sends an email via SMTP using Nodemailer.
  */
 export async function sendSmtpEmail(params: SmtpSendParams): Promise<{ success: boolean; messageId: string; envelope: any }> {
-  const smtpPort = params.config.smtpPort || 465;
-
-  const transporter = nodemailer.createTransport({
-    host: params.config.smtpHost,
-    port: smtpPort,
-    secure: smtpPort === 465,
-    auth: {
-      user: params.config.email,
-      pass: params.config.password,
-    },
-  });
+  const transporter = createSmtpTransport(params.config);
 
   const info = await transporter.sendMail(buildSmtpMailOptions(params));
 
