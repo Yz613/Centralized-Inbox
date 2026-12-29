@@ -264,10 +264,10 @@ export const InboxHeader: React.FC<InboxHeaderProps> = ({
           {/* Refresh button */}
           <button
             type="button"
-            onClick={() => syncAllInboxes()}
+            onClick={() => void syncAllInboxes({ force: true, repair: true })}
             disabled={isSyncing}
             className="p-1.5 hover:bg-slate-100 rounded-full text-slate-700 hover:text-black transition cursor-pointer disabled:opacity-50 shrink-0"
-            title="Refresh"
+            title="Refresh & resync all mailboxes"
           >
             <RotateCw className={`w-4 h-4 ${isSyncing ? 'animate-spin text-blue-600' : ''}`} />
           </button>

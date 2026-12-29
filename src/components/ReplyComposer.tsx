@@ -143,12 +143,14 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
   const initializedThreadIdRef = useRef<string | null>(null);
   const lastProjectIdRef = useRef<string>(thread.projectId);
   const handledReplyTokenRef = useRef<number>(0);
+  const userPickedInboxRef = useRef<boolean>(false);
 
   // Initialize reply composer state on mount or when switching threads
   useEffect(() => {
     if (initializedThreadIdRef.current === thread.id) return;
     initializedThreadIdRef.current = thread.id;
     lastProjectIdRef.current = thread.projectId;
+    userPickedInboxRef.current = false;
 
     const targetMsg =
       [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
@@ -189,6 +191,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
           (threadProjectInboxes.length === 0 || draftInbox.projectId === thread.projectId)
         ) {
           setSelectedInboxId(draft.fromInboxId);
+          userPickedInboxRef.current = true;
         }
       }
       if (draft.toList && draft.projectId && draftMatchesProject) {
@@ -221,6 +224,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
   useEffect(() => {
     if (lastProjectIdRef.current === thread.projectId) return;
     lastProjectIdRef.current = thread.projectId;
+    userPickedInboxRef.current = false;
     const targetMsg =
       [...(thread.messages || [])].reverse().find((m) => !m.isOutgoing) ||
       thread.messages?.[thread.messages.length - 1];
@@ -230,9 +234,11 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
     }
   }, [thread.projectId, thread, inboxes, threadProjectInboxes, gmailSendAs]);
 
-  // If inboxes loaded asynchronously after mount and selectedInboxId is empty, populate it
+  // Keep selectedInboxId synced to the best resolved default whenever inboxes finish loading or new thread messages arrive,
+  // unless the user explicitly overrode the sender dropdown for this conversation.
   useEffect(() => {
-    if (!selectedInboxId && defaultInbox?.id) {
+    if (!defaultInbox?.id) return;
+    if (!selectedInboxId || (!userPickedInboxRef.current && selectedInboxId !== defaultInbox.id)) {
       setSelectedInboxId(defaultInbox.id);
     }
   }, [selectedInboxId, defaultInbox?.id]);
@@ -284,6 +290,7 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
       thread.messages?.[thread.messages.length - 1];
     const target = resolveReplyInbox(thread, targetMsg, inboxes, threadProjectInboxes, gmailSendAs);
     if (target) {
+      userPickedInboxRef.current = false;
       setSelectedInboxId(target.id);
     }
     const ownEmailsForTarget = target?.email ? [...allOwnEmails, target.email] : allOwnEmails;
@@ -304,12 +311,16 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
         id: selectedInboxId,
         name: email.split('@')[0],
         email,
-        channel: carrier?.channel || 'cloudflare',
+        channel: 'cloudflare',
         role: carrier?.role || 'general',
         projectId: thread.projectId || carrier?.projectId || 'default',
         badgeColor: carrier?.badgeColor || '#3B82F6',
         unreadCount: 0,
         status: 'connected',
+        hasAppPassword: false,
+        canServerSend: carrier?.canServerSend ?? true,
+        sendProvider: 'cloudflare',
+        receivingMode: 'routing',
         lastSyncedAt: new Date().toISOString(),
       };
     }
@@ -678,6 +689,15 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
             <span>Forward</span>
           </button>
 
+          {target?.email && (
+            <span
+              className="text-xs text-[#5f6368] font-medium px-2.5 py-1 rounded-full bg-slate-100/90 border border-slate-200/80"
+              title={`Replies will be sent from ${target.email}`}
+            >
+              from <span className="text-[#202124] font-semibold">{target.email}</span>
+            </span>
+          )}
+
           {replyText.trim() && (
             <button
               type="button"
@@ -711,7 +731,10 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
           <div className="relative inline-block">
             <select
               value={selectedInboxId}
-              onChange={(e) => setSelectedInboxId(e.target.value)}
+              onChange={(e) => {
+                userPickedInboxRef.current = true;
+                setSelectedInboxId(e.target.value);
+              }}
               className="appearance-none bg-slate-100 border border-slate-300 rounded-full py-1.5 pl-3 pr-8 text-xs font-bold text-[#1f1f1f] focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
               {/* Strictly prioritize inboxes belonging to THIS thread's project */}
@@ -758,17 +781,25 @@ export const ReplyComposer: React.FC<ReplyComposerProps> = ({ thread, onSent }) 
             />
           )}
           {activeSenderInbox && threadProjectInboxes.length > 0 && activeSenderInbox.projectId !== thread.projectId && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-semibold">
-              <AlertCircle className="w-3 h-3 shrink-0" />
-              <span>Different project inbox</span>
-            </span>
+            defaultInbox?.id === activeSenderInbox.id ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-900 text-[11px] font-semibold">
+                <span>Matched recipient address</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-semibold">
+                <AlertCircle className="w-3 h-3 shrink-0" />
+                <span>Different project inbox</span>
+              </span>
+            )
           )}
           {activeSenderInbox && (
             <span className="text-xs text-[#3c4043] font-semibold">
-              {activeSenderInbox.hasAppPassword || activeSenderInbox.appPassword || activeSenderInbox.zohoAppPassword
+              {activeSenderInbox.sendProvider === 'resend'
+                ? 'Sending directly via Resend'
+                : activeSenderInbox.sendProvider === 'smtp' || activeSenderInbox.hasAppPassword || activeSenderInbox.appPassword || activeSenderInbox.zohoAppPassword
                 ? 'Sending directly via SMTP'
-                : activeSenderInbox.channel === 'cloudflare' || canSendAsInbox(activeSenderInbox.email)
-                ? 'Sending as this address'
+                : activeSenderInbox.sendProvider === 'cloudflare' || activeSenderInbox.canServerSend || activeSenderInbox.channel === 'cloudflare' || canSendAsInbox(activeSenderInbox.email)
+                ? 'Sending directly as this address'
                 : isGoogleConnected
                 ? 'Gmail relay · Reply-To this inbox'
                 : ''}

@@ -15,7 +15,7 @@ import {
   purgeExpiredTrash,
   syncThreadFtsIndex,
 } from './mailStore';
-import { syncMailbox, syncSavedMailboxes } from './mailboxSync';
+import { isImapSyncEligible, syncMailbox, syncSavedMailboxes } from './mailboxSync';
 import { b64urlToBytes, notifyNewMail } from './pushNotify';
 import {
   listRoutingRules,
@@ -53,6 +53,7 @@ type Bindings = {
   GOOGLE_OAUTH_CLIENT_ID?: string;
   GOOGLE_OAUTH_CLIENT_SECRET?: string;
   ENVIRONMENT?: string;
+  CLOUDFLARE_SENDING_DOMAINS?: string;
   FORWARD_EMAIL?: string;
   FORWARD_EMAIL_BY_DOMAIN?: string;
   /** Comma-separated warm-up markers. Set with `npx wrangler secret put WARMUP_FILTER_TAGS` so the phrase stays out of the repo. */
@@ -76,6 +77,137 @@ type Bindings = {
     }): Promise<{ messageId: string }>;
   };
 };
+
+const PUBLIC_WEBMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'zoho.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'yahoo.com',
+  'icloud.com',
+  'me.com',
+  'aol.com',
+  'proton.me',
+  'protonmail.com',
+]);
+
+const RELAY_LOCAL_PARTS = new Set(['shared', 'relay', 'forward', 'forwards', 'inbound', 'catchall', 'routing']);
+
+function parseCloudflareSendingDomains(env: Bindings): Set<string> {
+  return new Set(
+    (env.CLOUDFLARE_SENDING_DOMAINS || '')
+      .split(/[\s,;]+/)
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+function isDomainOnCloudflareSending(domain: string, env: Bindings): boolean {
+  const clean = domain.trim().toLowerCase();
+  if (!clean || PUBLIC_WEBMAIL_DOMAINS.has(clean)) return false;
+  return parseCloudflareSendingDomains(env).has(clean);
+}
+
+function computeInboxSendCapability(
+  row: {
+    email?: string | null;
+    channel?: string | null;
+    hasAppPassword?: unknown;
+    isResendKey?: unknown;
+    smtpHost?: string | null;
+    receivingMode?: string | null;
+  },
+  env: Bindings
+): { canServerSend: boolean; sendProvider: 'resend' | 'smtp' | 'cloudflare' | 'gmail_oauth' | 'none' } {
+  const email = String(row.email || '').trim().toLowerCase();
+  const domain = email.includes('@') ? email.split('@')[1] : '';
+  const hasPwd = Boolean(row.hasAppPassword);
+  const isResend = Boolean(row.isResendKey) || String(row.smtpHost || '').toLowerCase().includes('resend');
+  if (hasPwd && isResend) return { canServerSend: true, sendProvider: 'resend' };
+  if (hasPwd) return { canServerSend: true, sendProvider: 'smtp' };
+  if (row.channel === 'cloudflare' || isDomainOnCloudflareSending(domain, env)) {
+    return { canServerSend: true, sendProvider: 'cloudflare' };
+  }
+  if (row.receivingMode === 'routing' && domain && !PUBLIC_WEBMAIL_DOMAINS.has(domain)) {
+    return { canServerSend: true, sendProvider: 'cloudflare' };
+  }
+  if (row.channel === 'gmail') return { canServerSend: false, sendProvider: 'gmail_oauth' };
+  return { canServerSend: false, sendProvider: 'none' };
+}
+
+/** Extract clean RFC <id@domain> message IDs and cap References safely under Cloudflare's 2,048-byte header limit. */
+export function sanitizeThreadingHeaders(
+  inReplyTo?: unknown,
+  references?: unknown
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const normalizeId = (raw: string): string | null => {
+    const cleaned = raw.replace(/[\r\n]+/g, ' ').trim();
+    if (!cleaned) return null;
+    const bracketed = cleaned.match(/<[^<>\s@]+@[^<>\s@]+>/);
+    if (bracketed) return bracketed[0];
+    if (/^[^<>\s@]+@[^<>\s@]+$/.test(cleaned)) return `<${cleaned}>`;
+    return null;
+  };
+
+  if (typeof inReplyTo === 'string' && inReplyTo.trim()) {
+    const valid = normalizeId(inReplyTo);
+    if (valid) headers['In-Reply-To'] = valid;
+  }
+
+  const rawRefs: string[] = [];
+  if (Array.isArray(references)) {
+    for (const item of references) {
+      if (typeof item !== 'string') continue;
+      const matches = item.match(/<[^>]+>/g);
+      if (matches) rawRefs.push(...matches);
+      else rawRefs.push(item);
+    }
+  } else if (typeof references === 'string' && references.trim()) {
+    const matches = references.match(/<[^>]+>/g);
+    if (matches) rawRefs.push(...matches);
+    else rawRefs.push(...references.split(/\s+/));
+  }
+
+  const validRefs: string[] = [];
+  const seen = new Set<string>();
+  for (const r of rawRefs) {
+    const norm = normalizeId(r);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    validRefs.push(norm);
+  }
+  if (headers['In-Reply-To'] && !seen.has(headers['In-Reply-To'].toLowerCase())) {
+    validRefs.push(headers['In-Reply-To']);
+  }
+
+  if (validRefs.length > 0) {
+    // Preserve the root message ID and as many newest IDs as fit under 1,800 bytes
+    let joined = validRefs.join(' ');
+    if (joined.length > 1800) {
+      const root = validRefs[0];
+      const tail: string[] = [];
+      let budget = 1800 - root.length - 1;
+      for (let i = validRefs.length - 1; i >= 1; i--) {
+        const token = validRefs[i];
+        if (token.length + 1 <= budget) {
+          tail.unshift(token);
+          budget -= token.length + 1;
+        } else {
+          break;
+        }
+      }
+      joined = [root, ...tail].join(' ');
+    }
+    headers.References = joined;
+  }
+
+  return headers;
+}
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -274,6 +406,7 @@ app.get('/api/inboxes', async (c) => {
                 inboxes.imap_host as imapHost, inboxes.imap_port as imapPort,
                 inboxes.smtp_host as smtpHost, inboxes.smtp_port as smtpPort,
                 (inboxes.app_password IS NOT NULL AND inboxes.app_password != '') as hasAppPassword,
+                (inboxes.app_password LIKE 're_%') as isResendKey,
                 inboxes.auth_type as authType,
                 inboxes.zoho_region as zohoRegion, inboxes.receiving_mode as receivingMode,
                 inboxes.last_received_at as lastReceivedAt, inboxes.delivery_error as deliveryError,
@@ -296,6 +429,7 @@ app.get('/api/inboxes', async (c) => {
                 inboxes.imap_host as imapHost, inboxes.imap_port as imapPort,
                 inboxes.smtp_host as smtpHost, inboxes.smtp_port as smtpPort,
                 (inboxes.app_password IS NOT NULL AND inboxes.app_password != '') as hasAppPassword,
+                (inboxes.app_password LIKE 're_%') as isResendKey,
                 inboxes.auth_type as authType,
                 inboxes.zoho_region as zohoRegion, inboxes.receiving_mode as receivingMode,
                 inboxes.last_received_at as lastReceivedAt, inboxes.delivery_error as deliveryError,
@@ -310,16 +444,25 @@ app.get('/api/inboxes', async (c) => {
       results = legacy.results || [];
     }
 
-    const inboxes = results.map((i: any) => ({
-      ...i,
-      appPassword: undefined,
-      unreadCount: 0,
-      hasAppPassword: Boolean(i.hasAppPassword),
-      syncActionsToProvider: Boolean(i.syncActionsToProvider),
-      isLiveConnected: Boolean(i.lastSyncedAt || i.lastReceivedAt),
-      errorDetail: i.deliveryError || i.syncError || undefined,
-      zohoAppPassword: undefined,
-    }));
+    const inboxes = results.map((i: any) => {
+      const capability = computeInboxSendCapability(i, c.env);
+      const isRouting = i.receivingMode === 'routing' || i.channel === 'cloudflare';
+      const { isResendKey: _dropResendFlag, ...rest } = i;
+      return {
+        ...rest,
+        appPassword: undefined,
+        unreadCount: 0,
+        hasAppPassword: Boolean(i.hasAppPassword),
+        canServerSend: capability.canServerSend,
+        sendProvider: capability.sendProvider,
+        syncActionsToProvider: Boolean(i.syncActionsToProvider),
+        isLiveConnected: Boolean(i.lastSyncedAt || i.lastReceivedAt || capability.canServerSend),
+        // Routing-mode inboxes receive live via Cloudflare Email Routing; don't mark them broken because optional Zoho IMAP is off.
+        syncError: isRouting ? undefined : i.syncError || undefined,
+        errorDetail: i.deliveryError || (!isRouting ? i.syncError : undefined) || undefined,
+        zohoAppPassword: undefined,
+      };
+    });
 
     return c.json({ inboxes });
   } catch (err: any) {
@@ -464,6 +607,26 @@ app.put('/api/inboxes/:id', async (c) => {
           id
         )
         .run();
+    }
+    const connectionSettingsChanged = Boolean(
+      nextPassword ||
+        b.imapHost !== undefined ||
+        b.imapPort !== undefined ||
+        b.smtpHost !== undefined ||
+        b.smtpPort !== undefined ||
+        b.receivingMode !== undefined ||
+        b.status === 'connected' ||
+        b.clearErrors === true
+    );
+    if (connectionSettingsChanged) {
+      await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL WHERE id = ?")
+        .bind(id)
+        .run()
+        .catch(() => {});
+      await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0 WHERE inbox_id = ?')
+        .bind(id)
+        .run()
+        .catch(() => {});
     }
     return c.json({ success: true });
   } catch (err: any) {
@@ -1126,42 +1289,149 @@ app.post('/api/mail/verify', async (c) => {
     const body = await c.req.json();
     let { email, password, appPassword, imapHost, imapPort, smtpHost, smtpPort, inboxId } = body;
     let pwd = password || appPassword;
+    let storedRow: any = null;
 
     // Allow verifying an existing stored inbox by inboxId without sending the password back to the browser
     if (!pwd && (inboxId || email)) {
-      const row = inboxId
-        ? await c.env.DB.prepare('SELECT email, app_password, imap_host, imap_port, smtp_host, smtp_port FROM inboxes WHERE id = ?')
+      storedRow = inboxId
+        ? await c.env.DB.prepare('SELECT id, email, channel, receiving_mode, app_password, imap_host, imap_port, smtp_host, smtp_port FROM inboxes WHERE id = ?')
             .bind(inboxId)
             .first<any>()
-        : await c.env.DB.prepare('SELECT email, app_password, imap_host, imap_port, smtp_host, smtp_port FROM inboxes WHERE LOWER(email) = LOWER(?)')
+        : await c.env.DB.prepare('SELECT id, email, channel, receiving_mode, app_password, imap_host, imap_port, smtp_host, smtp_port FROM inboxes WHERE LOWER(email) = LOWER(?)')
             .bind(String(email))
             .first<any>();
-      if (row?.app_password) {
-        email = email || row.email;
-        pwd = row.app_password;
-        imapHost = imapHost || row.imap_host;
-        imapPort = imapPort || row.imap_port;
-        smtpHost = smtpHost || row.smtp_host;
-        smtpPort = smtpPort || row.smtp_port;
+      if (storedRow) {
+        email = email || storedRow.email;
+        if (storedRow.app_password) pwd = storedRow.app_password;
+        imapHost = imapHost || storedRow.imap_host;
+        imapPort = imapPort || storedRow.imap_port;
+        smtpHost = smtpHost || storedRow.smtp_host;
+        smtpPort = smtpPort || storedRow.smtp_port;
       }
     }
 
-    if (!email || !pwd) {
+    const emailStr = String(email || '').trim();
+    const domain = emailStr.includes('@') ? emailStr.split('@')[1].toLowerCase() : '';
+
+    // Cloudflare Email Sending / Routing inbox without SMTP password
+    if (!pwd) {
+      if (emailStr && (storedRow?.channel === 'cloudflare' || isDomainOnCloudflareSending(domain, c.env) || (storedRow?.receiving_mode === 'routing' && domain && !PUBLIC_WEBMAIL_DOMAINS.has(domain)))) {
+        const ready = Boolean(c.env.EMAIL);
+        if (ready && storedRow?.id) {
+          await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL WHERE id = ?")
+            .bind(storedRow.id)
+            .run()
+            .catch(() => {});
+          await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0 WHERE inbox_id = ?')
+            .bind(storedRow.id)
+            .run()
+            .catch(() => {});
+        }
+        return c.json({
+          success: ready,
+          imap: {
+            success: true,
+            message: `Inbound live via Cloudflare Email Routing (${domain}).`,
+          },
+          smtp: {
+            success: ready,
+            message: ready
+              ? `Cloudflare Email Sending ready for ${emailStr}.`
+              : 'Cloudflare EMAIL binding is not configured on this Worker.',
+          },
+        });
+      }
       return c.json({ success: false, message: 'Email and App Password are required' }, 400);
     }
 
-    const isZoho = String(email).toLowerCase().includes('zoho') || (imapHost && String(imapHost).toLowerCase().includes('zoho'));
+    if (!emailStr) {
+      return c.json({ success: false, message: 'Email and App Password are required' }, 400);
+    }
+
+    // Resend API key verification (supports both full-access and sending-only keys)
+    if (String(pwd).trim().startsWith('re_') || (smtpHost && String(smtpHost).toLowerCase().includes('resend'))) {
+      const start = Date.now();
+      const resendRes = await fetch('https://api.resend.com/domains', {
+        headers: { Authorization: `Bearer ${String(pwd).trim()}` },
+      });
+      const resendData: any = await resendRes.json().catch(() => ({}));
+      const msg = String(resendData?.message || '');
+      const sendingOnlyValid = resendRes.status === 401 && /restricted to only send emails/i.test(msg);
+      const ok = resendRes.ok || sendingOnlyValid;
+      if (ok && storedRow?.id) {
+        await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL WHERE id = ?").bind(storedRow.id).run().catch(() => {});
+        await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0 WHERE inbox_id = ?').bind(storedRow.id).run().catch(() => {});
+      }
+      return c.json({
+        success: ok,
+        imap: {
+          success: true,
+          message: 'Inbound routed via Cloudflare / forwarding.',
+          latencyMs: 0,
+        },
+        smtp: {
+          success: ok,
+          message: ok
+            ? `Resend API key verified${sendingOnlyValid ? ' (sending-only key)' : ''}. Outbound ready.`
+            : msg || `Resend authentication failed (HTTP ${resendRes.status}).`,
+          latencyMs: Date.now() - start,
+        },
+      });
+    }
+
+    const isZoho =
+      storedRow?.channel === 'zoho' ||
+      emailStr.toLowerCase().includes('zoho') ||
+      (imapHost && String(imapHost).toLowerCase().includes('zoho')) ||
+      (smtpHost && String(smtpHost).toLowerCase().includes('zoho'));
     const defaultImap = isZoho ? 'imap.zoho.com' : 'imap.gmail.com';
     const defaultSmtp = isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com';
+    const skipImapCheck = Boolean(storedRow?.receiving_mode === 'routing' && isZoho);
 
-    const result = await verifyMailConnection({
-      email,
-      password: pwd,
-      imapHost: imapHost || defaultImap,
-      imapPort: Number(imapPort) || 993,
-      smtpHost: smtpHost || defaultSmtp,
-      smtpPort: Number(smtpPort) || 465,
-    });
+    const result = await verifyMailConnection(
+      {
+        email: emailStr,
+        password: pwd,
+        imapHost: imapHost || defaultImap,
+        imapPort: Number(imapPort) || 993,
+        smtpHost: smtpHost || defaultSmtp,
+        smtpPort: Number(smtpPort) || 465,
+      },
+      { skipImap: skipImapCheck }
+    );
+
+    // Auto-heal stored Zoho host/port and clear stale errors in D1 when verification succeeded
+    if (storedRow?.id && (result.smtp.resolvedHost || result.imap.resolvedHost || result.smtp.success)) {
+      const nextSmtpHost = result.smtp.resolvedHost || storedRow.smtp_host;
+      const nextSmtpPort = result.smtp.resolvedPort || storedRow.smtp_port || 465;
+      const nextImapHost = result.imap.resolvedHost || storedRow.imap_host;
+      if (
+        nextSmtpHost !== storedRow.smtp_host ||
+        nextSmtpPort !== storedRow.smtp_port ||
+        nextImapHost !== storedRow.imap_host ||
+        result.smtp.success
+      ) {
+        await c.env.DB.prepare(
+          "UPDATE inboxes SET smtp_host = COALESCE(?, smtp_host), smtp_port = COALESCE(?, smtp_port), imap_host = COALESCE(?, imap_host), status = CASE WHEN ? = 1 THEN 'connected' ELSE status END, delivery_error = CASE WHEN ? = 1 THEN NULL ELSE delivery_error END WHERE id = ?"
+        )
+          .bind(
+            nextSmtpHost ?? null,
+            nextSmtpPort ?? null,
+            nextImapHost ?? null,
+            result.smtp.success ? 1 : 0,
+            result.smtp.success ? 1 : 0,
+            storedRow.id
+          )
+          .run()
+          .catch(() => {});
+      }
+      if (result.imap.success || storedRow.receiving_mode === 'routing') {
+        await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0 WHERE inbox_id = ?')
+          .bind(storedRow.id)
+          .run()
+          .catch(() => {});
+      }
+    }
 
     return c.json(result);
   } catch (error: any) {
@@ -1170,9 +1440,21 @@ app.post('/api/mail/verify', async (c) => {
 });
 
 app.post('/api/mail/fetch', async (c) => {
-  const { inboxId } = await c.req.json();
+  const { inboxId, force } = await c.req.json();
   const inbox = await c.env.DB.prepare('SELECT * FROM inboxes WHERE id = ?').bind(inboxId).first<any>();
-  if (!inbox?.app_password) return c.json({ success: false, message: 'Save an App Password for this mailbox before syncing.' }, 400);
+  if (!inbox) return c.json({ success: false, message: 'Inbox not found.' }, 404);
+  if (!isImapSyncEligible(inbox)) {
+    if (inbox.receiving_mode === 'routing' || inbox.channel === 'cloudflare') {
+      return c.json({ success: true, fetched: 0, skipped: 0, message: 'Inbound arrives live via Email Routing.' });
+    }
+    return c.json({ success: false, message: 'Save an App Password for this mailbox before syncing.' }, 400);
+  }
+  if (force) {
+    await c.env.DB.prepare('UPDATE mailbox_sync SET lease_until = 0, error = NULL WHERE inbox_id = ?')
+      .bind(inboxId)
+      .run()
+      .catch(() => {});
+  }
   const result = await syncMailbox(c.env.DB, inbox, parseSkipTags(c.env.WARMUP_FILTER_TAGS));
   await notifyNewMail(c.env, result.inserted, 'recent');
   if (result.inserted.length > 0 && c.env.AI) {
@@ -1183,6 +1465,220 @@ app.post('/api/mail/fetch', async (c) => {
   // A deferred result means we did not contact the mail server (still backing off from a stored failure), so it is not a gateway error.
   const status = result.success || ('deferred' in result && result.deferred) ? 200 : 502;
   return c.json({ ...publicResult, message: 'error' in publicResult ? publicResult.error : undefined }, status);
+});
+
+// One-click Resync & Auto-Repair endpoint for the UI's Sync All / Fix / Test buttons
+app.post('/api/mail/resync', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const targetInboxId = typeof body?.inboxId === 'string' && body.inboxId.trim() ? body.inboxId.trim() : null;
+    const repair = body?.repair !== false;
+    const skipTags = parseSkipTags(c.env.WARMUP_FILTER_TAGS);
+    const now = new Date().toISOString();
+
+    const rows = targetInboxId
+      ? [await c.env.DB.prepare('SELECT * FROM inboxes WHERE id = ?').bind(targetInboxId).first<any>()].filter(Boolean)
+      : ((await c.env.DB.prepare('SELECT * FROM inboxes ORDER BY created_at ASC').all<any>()).results || []);
+
+    if (targetInboxId && rows.length === 0) {
+      return c.json({ success: false, message: 'Inbox not found.' }, 404);
+    }
+
+    const processInbox = async (inbox: any) => {
+      const emailStr = String(inbox.email || '').trim();
+      const domain = emailStr.includes('@') ? emailStr.split('@')[1].toLowerCase() : '';
+      const pwd = typeof inbox.app_password === 'string' ? inbox.app_password.trim() : '';
+      const isResend = Boolean(pwd && (pwd.startsWith('re_') || String(inbox.smtp_host || '').toLowerCase().includes('resend')));
+      const isRouting = inbox.receiving_mode === 'routing' || inbox.channel === 'cloudflare';
+      const hadError = Boolean(inbox.status === 'error' || inbox.delivery_error);
+      let repaired = false;
+
+      // 1. Resend-backed routing inbox (e.g. external-DNS forwarded mailbox)
+      if (isResend) {
+        try {
+          const resendRes = await fetch('https://api.resend.com/domains', {
+            headers: { Authorization: `Bearer ${pwd}` },
+          });
+          const resendData: any = await resendRes.json().catch(() => ({}));
+          const msg = String(resendData?.message || '');
+          const ok = resendRes.ok || (resendRes.status === 401 && /restricted to only send emails/i.test(msg));
+          if (ok) {
+            await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL, last_synced_at = ? WHERE id = ?")
+              .bind(now, inbox.id).run().catch(() => {});
+            await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0, pending = 0 WHERE inbox_id = ?')
+              .bind(inbox.id).run().catch(() => {});
+            return { inboxId: inbox.id, email: emailStr, ok: true, mode: 'resend', repaired: hadError, fetched: 0, message: 'Resend outbound & Cloudflare inbound ready.' };
+          }
+          return { inboxId: inbox.id, email: emailStr, ok: false, mode: 'resend', repaired: false, fetched: 0, message: msg || `Resend check failed (HTTP ${resendRes.status}).` };
+        } catch (err: any) {
+          return { inboxId: inbox.id, email: emailStr, ok: false, mode: 'resend', repaired: false, fetched: 0, message: err?.message || 'Resend verification failed.' };
+        }
+      }
+
+      // 2. Mailbox-mode IMAP account (e.g. Gmail App Password or Zoho IMAP mailbox)
+      if (isImapSyncEligible(inbox) && !isRouting) {
+        if (repair) {
+          await c.env.DB.prepare('UPDATE mailbox_sync SET lease_until = 0, error = NULL WHERE inbox_id = ?')
+            .bind(inbox.id).run().catch(() => {});
+        }
+        const syncRes = await syncMailbox(c.env.DB, inbox, skipTags);
+        if (syncRes.inserted.length > 0) {
+          await notifyNewMail(c.env, syncRes.inserted, 'recent');
+          if (c.env.AI) {
+            const task = triageStoredThreadsWithClef({ env: c.env, alerts: syncRes.inserted, maxThreads: 5 });
+            try { c.executionCtx.waitUntil(task); } catch { void task; }
+          }
+        }
+        if (syncRes.success) {
+          await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL WHERE id = ?")
+            .bind(inbox.id).run().catch(() => {});
+          return {
+            inboxId: inbox.id,
+            email: emailStr,
+            ok: true,
+            mode: 'imap',
+            repaired: hadError,
+            fetched: 'fetched' in syncRes ? (syncRes.fetched || 0) : 0,
+            message: `Synced live (${'fetched' in syncRes ? (syncRes.fetched || 0) : 0} new).`,
+          };
+        }
+        return {
+          inboxId: inbox.id,
+          email: emailStr,
+          ok: false,
+          mode: 'imap',
+          repaired: false,
+          fetched: 0,
+          message: ('error' in syncRes && syncRes.error) ? String(syncRes.error) : 'Mailbox sync failed.',
+        };
+      }
+
+      // 3. Routing-mode account with SMTP password (e.g. Zoho SMTP + Cloudflare Email Routing)
+      if (pwd && isRouting) {
+        const isZoho = inbox.channel === 'zoho' || String(inbox.smtp_host || '').toLowerCase().includes('zoho');
+        const verify = await verifyMailConnection(
+          {
+            email: emailStr,
+            password: pwd,
+            imapHost: inbox.imap_host || (isZoho ? 'imap.zoho.com' : 'imap.gmail.com'),
+            imapPort: Number(inbox.imap_port) || 993,
+            smtpHost: inbox.smtp_host || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com'),
+            smtpPort: Number(inbox.smtp_port) || 465,
+          },
+          { skipImap: true }
+        );
+        const cfFallbackReady = Boolean(c.env.EMAIL) && isDomainOnCloudflareSending(domain, c.env);
+        if (verify.smtp.success) {
+          const nextHost = verify.smtp.resolvedHost || inbox.smtp_host;
+          const nextPort = verify.smtp.resolvedPort || inbox.smtp_port || 465;
+          if (nextHost !== inbox.smtp_host || nextPort !== inbox.smtp_port) repaired = true;
+          await c.env.DB.prepare(
+            "UPDATE inboxes SET smtp_host = COALESCE(?, smtp_host), smtp_port = COALESCE(?, smtp_port), status = 'connected', delivery_error = NULL, last_synced_at = ? WHERE id = ?"
+          )
+            .bind(nextHost ?? null, nextPort ?? null, now, inbox.id)
+            .run()
+            .catch(() => {});
+          await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0, pending = 0 WHERE inbox_id = ?')
+            .bind(inbox.id).run().catch(() => {});
+          return {
+            inboxId: inbox.id,
+            email: emailStr,
+            ok: true,
+            mode: 'smtp',
+            repaired: repaired || hadError,
+            fetched: 0,
+            message: `SMTP verified (${nextHost}:${nextPort}) & Cloudflare routing live.`,
+          };
+        }
+        if (cfFallbackReady) {
+          await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL, last_synced_at = ? WHERE id = ?")
+            .bind(now, inbox.id).run().catch(() => {});
+          await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0, pending = 0 WHERE inbox_id = ?')
+            .bind(inbox.id).run().catch(() => {});
+          return {
+            inboxId: inbox.id,
+            email: emailStr,
+            ok: true,
+            mode: 'cloudflare',
+            repaired: true,
+            fetched: 0,
+            message: `Cloudflare Email Sending & Routing ready (SMTP fallback active: ${verify.smtp.message}).`,
+          };
+        }
+        return {
+          inboxId: inbox.id,
+          email: emailStr,
+          ok: false,
+          mode: 'smtp',
+          repaired: false,
+          fetched: 0,
+          message: verify.smtp.message || 'SMTP verification failed.',
+        };
+      }
+
+      // 4. Passwordless Cloudflare Email Routing & Sending custom-domain account
+      if (isRouting && domain && !PUBLIC_WEBMAIL_DOMAINS.has(domain)) {
+        const ready = Boolean(c.env.EMAIL) && (isDomainOnCloudflareSending(domain, c.env) || inbox.channel === 'cloudflare');
+        if (ready) {
+          await c.env.DB.prepare("UPDATE inboxes SET status = 'connected', delivery_error = NULL, last_synced_at = ? WHERE id = ?")
+            .bind(now, inbox.id).run().catch(() => {});
+          await c.env.DB.prepare('UPDATE mailbox_sync SET error = NULL, lease_until = 0, pending = 0 WHERE inbox_id = ?')
+            .bind(inbox.id).run().catch(() => {});
+          return {
+            inboxId: inbox.id,
+            email: emailStr,
+            ok: true,
+            mode: 'cloudflare',
+            repaired: hadError,
+            fetched: 0,
+            message: `Cloudflare Routing & Sending ready (${domain}).`,
+          };
+        }
+        return {
+          inboxId: inbox.id,
+          email: emailStr,
+          ok: false,
+          mode: 'cloudflare',
+          repaired: false,
+          fetched: 0,
+          message: `Cloudflare Email Sending is not enabled for ${domain}.`,
+        };
+      }
+
+      // 5. Gmail OAuth-only inbox (synced in browser session)
+      return {
+        inboxId: inbox.id,
+        email: emailStr,
+        ok: true,
+        mode: 'gmail_oauth',
+        repaired: false,
+        fetched: 0,
+        message: 'Uses Google Sign-In in this browser.',
+      };
+    };
+
+    const results: any[] = [];
+    for (let i = 0; i < rows.length; i += 3) {
+      results.push(...(await Promise.all(rows.slice(i, i + 3).map(processInbox))));
+    }
+
+    const failures = results.filter((r) => !r.ok).map((r) => `${r.email}: ${r.message}`);
+    const healthy = results.filter((r) => r.ok).length;
+    const repairedCount = results.filter((r) => r.repaired).length;
+    const fetchedTotal = results.reduce((sum, r) => sum + (r.fetched || 0), 0);
+
+    return c.json({
+      success: failures.length === 0,
+      total: results.length,
+      healthy,
+      repaired: repairedCount,
+      fetched: fetchedTotal,
+      failures,
+      results,
+    });
+  } catch (error: any) {
+    return c.json({ success: false, message: error?.message || 'Resync failed' }, 500);
+  }
 });
 
 // BATCH IMPORT THREADS & MESSAGES INTO D1
@@ -1234,6 +1730,54 @@ function emailServiceFailure(error: any, from: string): string {
   }
 }
 
+async function sendViaCloudflareEmail(
+  env: Bindings,
+  params: {
+    email: string;
+    senderName?: string;
+    toList: string[];
+    ccList: string[];
+    bccList: string[];
+    subject?: string;
+    text?: string;
+    body?: string;
+    html?: string;
+    inReplyTo?: unknown;
+    references?: unknown;
+    attachments?: any[];
+  }
+): Promise<{ success: boolean; messageId: string }> {
+  if (!env.EMAIL) {
+    throw new Error('Email sending is not configured on this inbox yet.');
+  }
+  const headers = sanitizeThreadingHeaders(params.inReplyTo, params.references);
+  const lifted = liftInlineImages(params.html, Array.isArray(params.attachments) ? params.attachments : []);
+  const files = lifted.files
+    .filter((file: any) => file?.contentBase64)
+    .map((file: any) => ({
+      content: String(file.contentBase64).replace(/\s+/g, ''),
+      filename: String(file.name || file.filename || 'attachment').replace(/[\r\n"]/g, ''),
+      type: file.type || 'application/octet-stream',
+      disposition: (file.inline && file.contentId ? 'inline' : 'attachment') as 'attachment' | 'inline',
+      ...(file.inline && file.contentId ? { contentId: String(file.contentId) } : {}),
+    }));
+  const cleanName = (params.senderName || '').replace(/[\r\n<>]+/g, ' ').trim();
+  const plainText = String(params.text || params.body || '');
+  const safeText = plainText.trim() ? plainText : lifted.html ? undefined : '(Empty message)';
+  const sent = await env.EMAIL.send({
+    from: cleanName && cleanName.toLowerCase() !== params.email.toLowerCase() ? { email: params.email, name: cleanName } : params.email,
+    to: params.toList,
+    ...(params.ccList.length ? { cc: params.ccList } : {}),
+    ...(params.bccList.length ? { bcc: params.bccList } : {}),
+    subject: params.subject || 'No Subject',
+    ...(safeText !== undefined ? { text: safeText } : {}),
+    ...(lifted.html ? { html: lifted.html } : {}),
+    ...(Object.keys(headers).length ? { headers } : {}),
+    ...(files.length ? { attachments: files } : {}),
+  });
+  return { success: true, messageId: sent.messageId };
+}
+
 app.post('/api/mail/send', async (c) => {
   try {
     const {
@@ -1261,29 +1805,37 @@ app.post('/api/mail/send', async (c) => {
     let pwd = password || appPassword;
     let host = smtpHost;
     let port = Number(smtpPort) || 465;
+    let matchedInboxIdForHeal: string | null = null;
+    const isSyntheticAlias = typeof inboxId === 'string' && inboxId.startsWith('sent-to-');
 
-    // If password not passed in payload, look up from stored inboxes in D1 (case-insensitive, with inboxId fallback)
-    if (!pwd && (email || inboxId)) {
+    // If password not passed in payload, look up from stored inboxes in D1 (exact email first, then inboxId if not synthetic)
+    if (!pwd && (email || inboxId) && !isSyntheticAlias) {
       try {
         const inboxRow =
           (email
             ? await c.env.DB.prepare(
-                'SELECT app_password, smtp_host, smtp_port FROM inboxes WHERE LOWER(email) = LOWER(?) AND app_password IS NOT NULL'
+                'SELECT id, email, app_password, smtp_host, smtp_port FROM inboxes WHERE LOWER(email) = LOWER(?) AND app_password IS NOT NULL AND app_password != \'\''
               )
                 .bind(String(email))
                 .first<any>()
             : null) ||
-          (inboxId && !String(inboxId).startsWith('sent-to-')
+          (inboxId
             ? await c.env.DB.prepare(
-                'SELECT app_password, smtp_host, smtp_port FROM inboxes WHERE id = ? AND app_password IS NOT NULL'
+                'SELECT id, email, app_password, smtp_host, smtp_port FROM inboxes WHERE id = ? AND app_password IS NOT NULL AND app_password != \'\''
               )
                 .bind(String(inboxId))
                 .first<any>()
             : null);
-        if (inboxRow && inboxRow.app_password) {
+        // Only apply a stored SMTP password when the row matches this email address (never authenticate as another user's Zoho mailbox)
+        if (
+          inboxRow &&
+          inboxRow.app_password &&
+          (!email || String(inboxRow.email || '').toLowerCase() === String(email).trim().toLowerCase())
+        ) {
           pwd = inboxRow.app_password as string;
-          host = host || (inboxRow.smtp_host as string) || 'smtp.zoho.com';
+          host = host || (inboxRow.smtp_host as string) || undefined;
           port = Number(inboxRow.smtp_port) || port;
+          matchedInboxIdForHeal = inboxRow.id || null;
         }
       } catch (dbLookupErr) {
         console.warn('Could not query inbox password from D1:', dbLookupErr);
@@ -1301,21 +1853,27 @@ app.post('/api/mail/send', async (c) => {
       return c.json({ success: false, message: 'Missing a recipient address.' }, 400);
     }
 
+    const normalizedFrom = String(email).trim().toLowerCase();
+    const fromDomain = normalizedFrom.includes('@') ? normalizedFrom.split('@')[1] : '';
+    const canCloudflareDomainSend = isDomainOnCloudflareSending(fromDomain, c.env);
+
     let sendResult: any = { success: true, messageId: `msg-out-${Date.now()}` };
 
     if (!pwd) {
-      const normalizedFrom = String(email).trim().toLowerCase();
-      const fromDomain = normalizedFrom.includes('@') ? normalizedFrom.split('@')[1] : '';
       let routingInbox = await c.env.DB.prepare(
-        'SELECT id, channel FROM inboxes WHERE LOWER(email) = ?'
+        'SELECT id, channel, receiving_mode FROM inboxes WHERE LOWER(email) = ?'
       ).bind(normalizedFrom).first<any>();
-      // Allow sending from synthetic catch-all aliases on a domain already connected to Cloudflare Direct
-      if (!routingInbox && fromDomain) {
+      // Allow sending from synthetic catch-all aliases or any configured inbox on a connected custom domain
+      if (!routingInbox && fromDomain && !PUBLIC_WEBMAIL_DOMAINS.has(fromDomain)) {
         routingInbox = await c.env.DB.prepare(
-          "SELECT id, channel FROM inboxes WHERE channel = 'cloudflare' AND LOWER(email) LIKE ? LIMIT 1"
+          "SELECT id, channel, receiving_mode FROM inboxes WHERE (channel = 'cloudflare' OR receiving_mode = 'routing') AND LOWER(email) LIKE ? LIMIT 1"
         ).bind(`%@${fromDomain}`).first<any>();
       }
-      if (routingInbox?.channel !== 'cloudflare') {
+      const allowedViaCloudflare =
+        routingInbox?.channel === 'cloudflare' ||
+        (Boolean(routingInbox) && (canCloudflareDomainSend || (routingInbox.receiving_mode === 'routing' && !PUBLIC_WEBMAIL_DOMAINS.has(fromDomain))));
+
+      if (!allowedViaCloudflare) {
         return c.json({
           success: false,
           message: 'No SMTP password on file. Sign in with Gmail to send for free.',
@@ -1324,32 +1882,21 @@ app.post('/api/mail/send', async (c) => {
       if (!c.env.EMAIL) {
         return c.json({ success: false, message: 'Email sending is not configured on this inbox yet.' }, 500);
       }
-      const headers: Record<string, string> = {};
-      if (inReplyTo) headers['In-Reply-To'] = String(inReplyTo);
-      if (references) headers.References = Array.isArray(references) ? references.filter(Boolean).join(' ') : String(references);
-      const lifted = liftInlineImages(html, Array.isArray(attachments) ? attachments : []);
-      const files = lifted.files
-        .filter((file: any) => file?.contentBase64)
-        .map((file: any) => ({
-          content: String(file.contentBase64).replace(/\s+/g, ''),
-          filename: String(file.name || file.filename || 'attachment').replace(/[\r\n"]/g, ''),
-          type: file.type || 'application/octet-stream',
-          disposition: (file.inline && file.contentId ? 'inline' : 'attachment') as 'attachment' | 'inline',
-          ...(file.inline && file.contentId ? { contentId: String(file.contentId) } : {}),
-        }));
       try {
-        const sent = await c.env.EMAIL.send({
-          from: senderName ? { email, name: senderName } : email,
-          to: toList,
-          ...(ccList.length ? { cc: ccList } : {}),
-          ...(bccList.length ? { bcc: bccList } : {}),
-          subject: subject || 'No Subject',
-          text: text || body || '',
-          ...(lifted.html ? { html: lifted.html } : {}),
-          ...(Object.keys(headers).length ? { headers } : {}),
-          ...(files.length ? { attachments: files } : {}),
+        sendResult = await sendViaCloudflareEmail(c.env, {
+          email: String(email).trim(),
+          senderName,
+          toList,
+          ccList,
+          bccList,
+          subject,
+          text,
+          body,
+          html,
+          inReplyTo,
+          references,
+          attachments,
         });
-        sendResult = { success: true, messageId: sent.messageId };
       } catch (error: any) {
         return c.json({ success: false, message: emailServiceFailure(error, String(email)) }, 502);
       }
@@ -1359,9 +1906,7 @@ app.post('/api/mail/send', async (c) => {
     if (pwd) {
       const isResend = String(pwd).startsWith('re_') || (host && String(host).toLowerCase().includes('resend'));
       if (isResend) {
-        const headers: Record<string, string> = {};
-        if (inReplyTo) headers['In-Reply-To'] = String(inReplyTo);
-        if (references) headers.References = Array.isArray(references) ? references.filter(Boolean).join(' ') : String(references);
+        const headers = sanitizeThreadingHeaders(inReplyTo, references);
         const lifted = liftInlineImages(html, Array.isArray(attachments) ? attachments : []);
         const files = lifted.files
           .filter((file: any) => file?.contentBase64)
@@ -1370,6 +1915,7 @@ app.post('/api/mail/send', async (c) => {
             filename: String(file.name || file.filename || 'attachment').replace(/[\r\n"]/g, ''),
             ...(file.inline && file.contentId ? { content_id: String(file.contentId) } : {}),
           }));
+        const cleanName = (senderName || '').replace(/[\r\n<>]+/g, ' ').trim();
         try {
           const resendRes = await fetch('https://api.resend.com/emails', {
             method: 'POST',
@@ -1378,7 +1924,7 @@ app.post('/api/mail/send', async (c) => {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-              from: senderName ? `${senderName} <${email}>` : email,
+              from: cleanName && cleanName.toLowerCase() !== normalizedFrom ? `${cleanName} <${email}>` : email,
               to: toList,
               ...(ccList.length ? { cc: ccList } : {}),
               ...(bccList.length ? { bcc: bccList } : {}),
@@ -1398,31 +1944,75 @@ app.post('/api/mail/send', async (c) => {
           return c.json({ success: false, message: resendErr?.message || 'Failed to send email via Resend' }, 502);
         }
       } else {
-        const isZoho = email.toLowerCase().includes('zoho') || (host && String(host).toLowerCase().includes('zoho'));
+        const isZoho = normalizedFrom.includes('zoho') || (host && String(host).toLowerCase().includes('zoho'));
         host = host || (isZoho ? 'smtp.zoho.com' : 'smtp.gmail.com');
         port = port || 465;
+        const cleanHeaders = sanitizeThreadingHeaders(inReplyTo, references);
 
         try {
           sendResult = await sendSmtpEmail({
             config: {
-              email,
+              email: String(email).trim(),
               password: pwd,
               imapHost: '',
               smtpHost: host,
               smtpPort: port,
             },
+            senderName,
             to: toList,
             cc: ccList,
             bcc: bccList,
             subject: subject || 'No Subject',
             text: text || body || '',
             html,
-            inReplyTo,
-            references,
+            inReplyTo: cleanHeaders['In-Reply-To'],
+            references: cleanHeaders.References,
             attachments,
           });
+          // Auto-heal smtp_host / smtp_port in D1 when Zoho fallback succeeded on a different host/port
+          if (
+            matchedInboxIdForHeal &&
+            ((sendResult.resolvedHost && sendResult.resolvedHost !== host) ||
+              (sendResult.resolvedPort && sendResult.resolvedPort !== port))
+          ) {
+            await c.env.DB.prepare('UPDATE inboxes SET smtp_host = ?, smtp_port = ? WHERE id = ?')
+              .bind(sendResult.resolvedHost || host, sendResult.resolvedPort || port, matchedInboxIdForHeal)
+              .run()
+              .catch(() => {});
+          }
         } catch (smtpErr: any) {
-          return c.json({ success: false, message: smtpErr?.message || 'Failed to send email via SMTP' }, 500);
+          // Automatic failover to Cloudflare Email Sending if this custom domain is onboarded on Cloudflare
+          if (c.env.EMAIL && canCloudflareDomainSend) {
+            console.warn(JSON.stringify({
+              message: 'smtp send failed, falling back to Cloudflare Email Sending',
+              from: normalizedFrom,
+              smtpHost: host,
+              error: String(smtpErr?.message || smtpErr).slice(0, 200),
+            }));
+            try {
+              sendResult = await sendViaCloudflareEmail(c.env, {
+                email: String(email).trim(),
+                senderName,
+                toList,
+                ccList,
+                bccList,
+                subject,
+                text,
+                body,
+                html,
+                inReplyTo,
+                references,
+                attachments,
+              });
+            } catch (cfErr: any) {
+              return c.json({
+                success: false,
+                message: `SMTP failed (${smtpErr?.message || 'error'}) and Cloudflare fallback failed (${emailServiceFailure(cfErr, String(email))})`,
+              }, 502);
+            }
+          } else {
+            return c.json({ success: false, message: smtpErr?.message || 'Failed to send email via SMTP' }, 500);
+          }
         }
       }
     }
@@ -2118,15 +2708,99 @@ Output strict JSON:
   }
 });
 
-/** Save every accepted email, using the SMTP envelope (including BCC/aliases). */
+/** Extract normalized email addresses from header values like "Name <a@b.com>, c@d.com". */
+function extractHeaderEmails(value: string | undefined | null): string[] {
+  if (!value) return [];
+  const matches = String(value).match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
+  return Array.from(new Set(matches.map((m) => m.trim().toLowerCase())));
+}
+
+/** Save every accepted email, using the SMTP envelope (including BCC/aliases) while properly resolving forwarded relay mail (e.g. external domain -> shared@). */
 export async function processInboundEmail(rawEmailStream: any, envelopeFrom: string, envelopeTo: string, env: Bindings) {
   try {
     const raw = typeof rawEmailStream === 'string' ? rawEmailStream : await new Response(rawEmailStream).arrayBuffer();
     const parsed = await PostalMime.parse(raw);
-    const recipient = (envelopeTo || parsed.to?.[0]?.address || '').trim().toLowerCase();
-    if (!recipient.includes('@')) throw new Error('Missing delivery recipient');
+    const envelopeRecipient = (envelopeTo || parsed.to?.[0]?.address || '').trim().toLowerCase();
+    if (!envelopeRecipient.includes('@')) throw new Error('Missing delivery recipient');
     const now = new Date().toISOString();
-    let inbox = await env.DB.prepare('SELECT * FROM inboxes WHERE LOWER(email) = ? ORDER BY created_at LIMIT 1').bind(recipient).first<any>();
+
+    const parsedToEmails = (parsed.to || [])
+      .map((t: any) => String(t?.address || '').trim().toLowerCase())
+      .filter((a: string) => a.includes('@'));
+    const parsedCcEmails = (parsed.cc || [])
+      .map((c: any) => String(c?.address || '').trim().toLowerCase())
+      .filter((a: string) => a.includes('@'));
+    const envelopeDirectlyAddressed =
+      parsedToEmails.includes(envelopeRecipient) || parsedCcEmails.includes(envelopeRecipient);
+    const [envelopeLocal, envelopeDomain] = envelopeRecipient.split('@');
+    const isRelayEnvelope = RELAY_LOCAL_PARTS.has(envelopeLocal);
+
+    // If mail was forwarded into a relay address (e.g. yehuda@lilmodlabs.com -> shared@kenegdo.app),
+    // route it directly to the real connected destination inbox instead of filing under the relay inbox.
+    let forwardedTargetInbox: any = null;
+    if (!envelopeDirectlyAddressed) {
+      const headerCandidates: string[] = [];
+      for (const h of parsed.headers || []) {
+        const key = String((h as any)?.key || '').toLowerCase();
+        if (
+          key === 'x-original-to' ||
+          key === 'x-forwarded-to' ||
+          key === 'original-recipient' ||
+          key === 'delivered-to' ||
+          key === 'x-projectinbox-recipient'
+        ) {
+          for (const addr of extractHeaderEmails((h as any)?.value)) {
+            if (addr !== envelopeRecipient && !headerCandidates.includes(addr)) headerCandidates.push(addr);
+          }
+        }
+      }
+      const orderedCandidates = Array.from(
+        new Set([...headerCandidates, ...parsedToEmails, ...parsedCcEmails])
+      ).filter((addr) => addr !== envelopeRecipient);
+
+      if (orderedCandidates.length > 0) {
+        const placeholders = orderedCandidates.map(() => '?').join(',');
+        const matchedRows = await env.DB.prepare(
+          `SELECT * FROM inboxes WHERE LOWER(email) IN (${placeholders}) ORDER BY created_at ASC`
+        )
+          .bind(...orderedCandidates)
+          .all<any>();
+        const byEmail = new Map<string, any>();
+        for (const row of matchedRows.results || []) {
+          const e = String(row.email || '').toLowerCase();
+          if (e && !byEmail.has(e)) byEmail.set(e, row);
+        }
+        for (const cand of orderedCandidates) {
+          const matched = byEmail.get(cand);
+          if (!matched) continue;
+          const candDomain = cand.split('@')[1] || '';
+          // Resolve to the addressed inbox when it's on another domain (external forwarding) or when the envelope is a dedicated relay alias
+          if ((candDomain && candDomain !== envelopeDomain) || isRelayEnvelope) {
+            forwardedTargetInbox = matched;
+            break;
+          }
+        }
+      }
+    }
+
+    const recipient = forwardedTargetInbox
+      ? String(forwardedTargetInbox.email).trim().toLowerCase()
+      : envelopeRecipient;
+
+    let inbox =
+      forwardedTargetInbox ||
+      (await env.DB.prepare('SELECT * FROM inboxes WHERE LOWER(email) = ? ORDER BY created_at LIMIT 1')
+        .bind(recipient)
+        .first<any>());
+
+    let envelopeInboxId: string | null = null;
+    if (forwardedTargetInbox) {
+      const envInbox = await env.DB.prepare('SELECT id FROM inboxes WHERE LOWER(email) = ? ORDER BY created_at LIMIT 1')
+        .bind(envelopeRecipient)
+        .first<{ id: string }>();
+      envelopeInboxId = envInbox?.id || null;
+    }
+
     if (!inbox) {
       const domain = recipient.split('@')[1];
       // Unknown aliases get their own account; never assign them to an unrelated mailbox.
@@ -2142,25 +2816,33 @@ export async function processInboundEmail(rawEmailStream: any, envelopeFrom: str
     }
     const from = { name: parsed.from?.name || parsed.from?.address || envelopeFrom, address: parsed.from?.address || envelopeFrom };
     const to = (parsed.to || []).map((t: any) => ({ name: t.name || t.address, address: t.address }));
-    if (!to.some(t => t.address?.toLowerCase() === recipient)) to.push({ name: recipient, address: recipient });
+    const ccList = (parsed.cc || []).map((x: any) => x.address).filter(Boolean);
+    const inToOrCc =
+      to.some((t) => t.address?.toLowerCase() === recipient) ||
+      ccList.some((c: string) => String(c).toLowerCase() === recipient);
+    // Only append recipient to `to` for genuine BCCs (never inject forwarding relay addresses into `to`)
+    if (!forwardedTargetInbox && !inToOrCc) {
+      to.push({ name: recipient, address: recipient });
+    }
     const digest = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
     const identity = parsed.messageId || digest(typeof raw === 'string' ? raw : new Uint8Array(raw));
     const references = typeof parsed.references === 'string' ? parsed.references.match(/<[^>]+>/g) || [] : [];
     const fallbackThreadId = `inbound-thread-${digest(`${inbox.id}:${references[0] || parsed.inReplyTo || identity}`)}`;
     const id = `inbound-msg-${digest(`${inbox.id}:${identity}`)}`;
+    const refCandidates = [id, parsed.messageId, parsed.inReplyTo, ...references].filter(Boolean) as string[];
     // Resolve existing thread BEFORE Clef triage so replies to outbound/moved threads reuse the real threadId & history
-    const existingThreadMatch = await findExistingThreadForReferences(
-      env.DB,
-      inbox.id,
-      [id, parsed.messageId, parsed.inReplyTo, ...references].filter(Boolean) as string[]
-    );
+    const existingThreadMatch =
+      (await findExistingThreadForReferences(env.DB, inbox.id, refCandidates)) ||
+      (envelopeInboxId && envelopeInboxId !== inbox.id
+        ? await findExistingThreadForReferences(env.DB, envelopeInboxId, refCandidates)
+        : null);
     const threadId = existingThreadMatch?.threadId || fallbackThreadId;
     const baseProjectId = existingThreadMatch?.projectId || inbox.project_id;
     const parsedDate = parsed.date ? Date.parse(parsed.date) : NaN;
     const timestamp = Number.isFinite(parsedDate) ? new Date(parsedDate).toISOString() : now;
     const body = parsed.text || (parsed.html || '').replace(/<[^>]+>/g, ' ');
     const message = { id,threadId,inboxId:inbox.id,projectId:baseProjectId,channel:inbox.channel,inboxRole:inbox.role,
-      from,to,cc:parsed.cc?.map((x:any) => x.address),subject:parsed.subject || '(No Subject)',bodyText:body,
+      from,to,cc:ccList.length ? ccList : undefined,subject:parsed.subject || '(No Subject)',bodyText:body,
       bodyHtml:parsed.html,timestamp,isOutgoing:false,messageId:parsed.messageId,inReplyTo:parsed.inReplyTo,references,
       attachments:(parsed.attachments || []).map((att:any) => ({ name:att.filename || 'attachment',
         size:`${att.content?.byteLength || 0} B`,type:att.mimeType,contentBase64:Buffer.from(att.content).toString('base64') })) };
@@ -2305,7 +2987,7 @@ export async function processInboundEmail(rawEmailStream: any, envelopeFrom: str
       { r2: env.MAIL_ATTACHMENTS }
     );
     await notifyNewMail(env, inserted, 'live');
-    return { success:true,threadId,messageId:id,decision:clefDecision };
+    return { success:true,threadId,messageId:id,resolvedRecipient:recipient,decision:clefDecision };
   } catch (error:any) {
     return { success:false,error:error?.message || 'Failed to store incoming mail' };
   }
@@ -2615,7 +3297,8 @@ export default {
   },
   async email(message: ForwardableEmailMessage, env: Bindings, _ctx: ExecutionContext) {
     const result = await processInboundEmail(message.raw, message.from, message.to, env);
-    const recipient = message.to.trim().toLowerCase();
+    const envelopeRecipient = message.to.trim().toLowerCase();
+    const resolvedRecipient = ((result as any).resolvedRecipient || envelopeRecipient).trim().toLowerCase();
     let forwardError: string | null = null;
     try {
       const rawOverrides = JSON.parse(env.FORWARD_EMAIL_BY_DOMAIN || '{}');
@@ -2623,14 +3306,31 @@ export default {
       for (const [k, v] of Object.entries(rawOverrides || {})) {
         if (typeof v === 'string') overrides[k.trim().toLowerCase()] = v;
       }
-      const forwardTarget = overrides[recipient.split('@')[1]] || env.FORWARD_EMAIL;
-      if (forwardTarget && forwardTarget.toLowerCase() !== recipient) {
-        await message.forward(forwardTarget, new Headers({ 'X-ProjectInbox-Recipient': recipient }) as any);
+      const forwardTarget =
+        overrides[resolvedRecipient.split('@')[1]] ||
+        overrides[envelopeRecipient.split('@')[1]] ||
+        env.FORWARD_EMAIL;
+      if (forwardTarget && forwardTarget.toLowerCase() !== envelopeRecipient && forwardTarget.toLowerCase() !== resolvedRecipient) {
+        await message.forward(forwardTarget, new Headers({ 'X-ProjectInbox-Recipient': resolvedRecipient }) as any);
       }
     } catch (error:any) { forwardError = error?.message || 'Backup forwarding failed'; }
-    const error = !result.success ? result.error : forwardError;
-    await env.DB.prepare('UPDATE inboxes SET delivery_error = ? WHERE LOWER(email) = ?').bind(error || null,recipient).run();
-    // Returning normally used to silently acknowledge failed deliveries. Surface the failure.
+    const isTransientForwardRateLimit =
+      result.success &&
+      Boolean(forwardError) &&
+      /\b421\b|4\.7\.28|rate limit|unsolicited mail|temporarily/i.test(forwardError || '');
+    if (isTransientForwardRateLimit) {
+      console.warn(JSON.stringify({
+        message: 'backup forward rate-limited after email was saved',
+        recipient: resolvedRecipient,
+        error: forwardError,
+      }));
+    }
+    const error = !result.success ? result.error : isTransientForwardRateLimit ? null : forwardError;
+    await env.DB.prepare('UPDATE inboxes SET delivery_error = ? WHERE LOWER(email) = ?').bind(error || null, resolvedRecipient).run();
+    if (resolvedRecipient !== envelopeRecipient) {
+      await env.DB.prepare('UPDATE inboxes SET delivery_error = NULL WHERE LOWER(email) = ?').bind(envelopeRecipient).run().catch(() => {});
+    }
+    // Returning normally used to silently acknowledge failed deliveries. Surface storage or permanent backup failures.
     if (error) throw new Error(error);
   },
 };

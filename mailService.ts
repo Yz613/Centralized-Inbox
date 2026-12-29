@@ -28,11 +28,14 @@ export interface VerifyResult {
     latencyMs?: number;
     totalMessages?: number;
     unreadMessages?: number;
+    resolvedHost?: string;
   };
   smtp: {
     success: boolean;
     message: string;
     latencyMs?: number;
+    resolvedHost?: string;
+    resolvedPort?: number;
   };
 }
 
@@ -62,6 +65,7 @@ export interface UnifiedMessage {
   messageId?: string;
   inReplyTo?: string;
   references?: string[];
+  forwardedFor?: string;
   attachments?: {
     name: string;
     size: string;
@@ -127,14 +131,42 @@ function parseAddresses(addrObj?: AddressObject | AddressObject[]): { name: stri
   return results;
 }
 
+export function isZohoHost(host?: string): boolean {
+  return Boolean(host && /(?:^|\.)zoho\.(?:com|eu|in|com\.au|com\.cn|jp)$/i.test(host.trim()));
+}
+
+export function alternateZohoSmtpHost(host: string): string | null {
+  const trimmed = host.trim();
+  if (!isZohoHost(trimmed)) return null;
+  if (/^smtppro\./i.test(trimmed)) return trimmed.replace(/^smtppro\./i, 'smtp.');
+  if (/^smtp\./i.test(trimmed)) return trimmed.replace(/^smtp\./i, 'smtppro.');
+  return null;
+}
+
+export function alternateZohoImapHost(host: string): string | null {
+  const trimmed = host.trim();
+  if (!isZohoHost(trimmed)) return null;
+  if (/^imappro\./i.test(trimmed)) return trimmed.replace(/^imappro\./i, 'imap.');
+  if (/^imap\./i.test(trimmed)) return trimmed.replace(/^imap\./i, 'imappro.');
+  return null;
+}
+
+export function isZohoHostMismatchError(err: unknown): boolean {
+  const text = String((err as any)?.responseText || (err as any)?.response || (err as any)?.message || err || '');
+  return /554\s+5\.7\.8|access restricted|server details you are using seems incorrect|zoho-mail-server-details/i.test(text);
+}
+
 /**
  * Verifies both IMAP and SMTP connections in parallel.
  */
-export async function verifyMailConnection(config: MailServerConfig): Promise<VerifyResult> {
+export async function verifyMailConnection(
+  config: MailServerConfig,
+  options: { skipImap?: boolean } = {}
+): Promise<VerifyResult> {
   const imapPort = config.imapPort || 993;
   const smtpPort = config.smtpPort || 465;
 
-  let imapResult = {
+  let imapResult: VerifyResult['imap'] = {
     success: false,
     message: '',
     latencyMs: 0,
@@ -142,70 +174,103 @@ export async function verifyMailConnection(config: MailServerConfig): Promise<Ve
     unreadMessages: 0,
   };
 
-  let smtpResult = {
+  let smtpResult: VerifyResult['smtp'] = {
     success: false,
     message: '',
     latencyMs: 0,
   };
 
-  // Test IMAP
-  const imapStart = Date.now();
-  const imapClient = new ImapFlow({
-    host: config.imapHost,
-    port: imapPort,
-    secure: imapPort === 993,
-    auth: {
-      user: config.email,
-      pass: config.password,
-    },
-    logger: false,
-    emitLogs: false,
-    tls: {
-      servername: config.imapHost,
-    },
-  });
-
-  const imapPromise = (async () => {
+  const tryImapHost = async (host: string) => {
+    const client = new ImapFlow({
+      host,
+      port: imapPort,
+      secure: imapPort === 993,
+      auth: {
+        user: config.email,
+        pass: config.password,
+      },
+      logger: false,
+      emitLogs: false,
+      connectionTimeout: 8000,
+      tls: {
+        servername: host,
+      },
+    });
     try {
-      await imapClient.connect();
+      await client.connect();
       let totalMessages = 0;
       let unreadMessages = 0;
-
-      // Some IMAP providers (including Zoho) can fail on STATUS "INBOX" command.
-      // If connect() succeeded, user is authenticated. We attempt status and fallback safely.
       try {
-        const status = await imapClient.status('INBOX', { messages: true, unseen: true });
+        const status = await client.status('INBOX', { messages: true, unseen: true });
         totalMessages = status.messages || 0;
         unreadMessages = status.unseen || 0;
-      } catch (statusErr) {
+      } catch {
         try {
-          const mb = await imapClient.mailboxOpen('INBOX', { readOnly: true });
+          const mb = await client.mailboxOpen('INBOX', { readOnly: true });
           totalMessages = mb.exists || 0;
         } catch {
           // Authentication succeeded even if mailbox count query was restricted
         }
       }
+      await client.logout();
+      return { totalMessages, unreadMessages, host };
+    } catch (err) {
+      try { await client.logout(); } catch { /* ignore */ }
+      throw err;
+    }
+  };
 
+  // Test IMAP (with automatic Zoho imap <-> imappro fallback on server-details mismatch)
+  const imapStart = Date.now();
+  const imapPromise = options.skipImap
+    ? Promise.resolve().then(() => {
+        imapResult = {
+          success: true,
+          message: 'Inbound routed live via Cloudflare Email Routing.',
+          latencyMs: 0,
+        };
+      })
+    : (async () => {
+    try {
+      const ok = await tryImapHost(config.imapHost);
       imapResult = {
         success: true,
-        message: `IMAP authenticated on ${config.imapHost}:${imapPort} (${totalMessages} messages).`,
+        message: `IMAP authenticated on ${ok.host}:${imapPort} (${ok.totalMessages} messages).`,
         latencyMs: Date.now() - imapStart,
-        totalMessages,
-        unreadMessages,
+        totalMessages: ok.totalMessages,
+        unreadMessages: ok.unreadMessages,
+        resolvedHost: ok.host,
       };
-      await imapClient.logout();
-    } catch (err: any) {
-      const serverResponse = err?.responseText || err?.response || '';
-      let helpfulMsg = serverResponse || err?.message || 'IMAP Authentication failed.';
+    } catch (firstErr: any) {
+      const altImap = alternateZohoImapHost(config.imapHost);
+      if (altImap && isZohoHostMismatchError(firstErr)) {
+        try {
+          const ok = await tryImapHost(altImap);
+          imapResult = {
+            success: true,
+            message: `IMAP authenticated on ${ok.host}:${imapPort} (${ok.totalMessages} messages).`,
+            latencyMs: Date.now() - imapStart,
+            totalMessages: ok.totalMessages,
+            unreadMessages: ok.unreadMessages,
+            resolvedHost: ok.host,
+          };
+          return;
+        } catch (altErr: any) {
+          firstErr = altErr;
+        }
+      }
+
+      const serverResponse = firstErr?.responseText || firstErr?.response || '';
+      let helpfulMsg = serverResponse || firstErr?.message || 'IMAP Authentication failed.';
       const isZoho = config.imapHost.toLowerCase().includes('zoho') || config.email.toLowerCase().includes('zoho');
 
       if (serverResponse.includes('enable IMAP') || serverResponse.includes('administrator')) {
         helpfulMsg = `Zoho IMAP is disabled for this account: "${serverResponse}". Fix: In Zoho Mail (mail.zoho.com) > Settings ⚙️ > Mail Accounts > POP/IMAP, check IMAP Access ON. If your email is under an organization domain, your administrator must enable IMAP under mailadmin.zoho.com > Users > Mail Settings > IMAP Access.`;
-      } else if (err?.message?.includes('Command failed') || err?.command === 'AUTHENTICATE' || err?.command === 'LOGIN') {
+      } else if (firstErr?.message?.includes('Command failed') || firstErr?.command === 'AUTHENTICATE' || firstErr?.command === 'LOGIN') {
         if (isZoho) {
           helpfulMsg = `Zoho IMAP login was rejected ('Command failed'). In Zoho, IMAP is OFF by default. Fix: Log into mail.zoho.com > Settings ⚙️ > Mail Accounts > Email Forwarding and POP/IMAP > Check "IMAP Access" to ENABLED (or enable in mailadmin.zoho.com).`;
         } else {
-          helpfulMsg = `IMAP login rejected (${err?.command || 'LOGIN'}). Ensure IMAP access is enabled in your email provider settings.`;
+          helpfulMsg = `IMAP login rejected (${firstErr?.command || 'LOGIN'}). Ensure IMAP access is enabled in your email provider settings.`;
         }
       }
 
@@ -216,33 +281,49 @@ export async function verifyMailConnection(config: MailServerConfig): Promise<Ve
         totalMessages: 0,
         unreadMessages: 0,
       };
-      try {
-        await imapClient.logout();
-      } catch {
-        // ignore
-      }
     }
   })();
 
-  // Test SMTP
+  // Test SMTP (with automatic Zoho smtp <-> smtppro fallback)
   const smtpStart = Date.now();
-  const transporter = createSmtpTransport(config, { connectionTimeout: 8000 });
-
   const smtpPromise = (async () => {
-    try {
-      await transporter.verify();
-      smtpResult = {
-        success: true,
-        message: `SMTP verified on ${config.smtpHost}:${smtpPort}. Outbound ready.`,
-        latencyMs: Date.now() - smtpStart,
-      };
-    } catch (err: any) {
-      smtpResult = {
-        success: false,
-        message: err?.message || 'SMTP Authentication failed. Check your email & App Password.',
-        latencyMs: Date.now() - smtpStart,
-      };
+    const candidates: { host: string; port: number }[] = [{ host: config.smtpHost, port: smtpPort }];
+    const altSmtp = alternateZohoSmtpHost(config.smtpHost);
+    if (altSmtp) candidates.push({ host: altSmtp, port: smtpPort });
+    if (smtpPort === 465) candidates.push({ host: config.smtpHost, port: 587 });
+
+    let lastErr: any = null;
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx];
+      const transporter = createSmtpTransport(
+        { ...config, smtpHost: candidate.host, smtpPort: candidate.port },
+        { connectionTimeout: 8000 }
+      );
+      try {
+        await transporter.verify();
+        smtpResult = {
+          success: true,
+          message: `SMTP verified on ${candidate.host}:${candidate.port}. Outbound ready.`,
+          latencyMs: Date.now() - smtpStart,
+          resolvedHost: candidate.host,
+          resolvedPort: candidate.port,
+        };
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        // Only try alternate host/port for Zoho host-mismatch or connection/socket errors
+        const retryable =
+          isZohoHostMismatchError(err) ||
+          /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|proxy request failed|socket|TLS/i.test(String(err?.message || ''));
+        if (!retryable) break;
+      }
     }
+
+    smtpResult = {
+      success: false,
+      message: lastErr?.message || 'SMTP Authentication failed. Check your email & App Password.',
+      latencyMs: Date.now() - smtpStart,
+    };
   })();
 
   await Promise.all([imapPromise, smtpPromise]);
@@ -302,7 +383,7 @@ export async function fetchImapPage(params: {
     logger: false, emitLogs: false, connectionTimeout: 15000, greetingTimeout: 15000, socketTimeout: 30000,
     tls: { servername: params.config.imapHost },
   });
-  const parsedItems: { uid: number; folder: string; specialUse?: string; validity: string; flags: Set<string>; internalDate: Date; mail: ParsedMail; spam: ReturnType<typeof assessSpam> }[] = [];
+  const parsedItems: { uid: number; folder: string; specialUse?: string; validity: string; flags: Set<string>; internalDate: Date; mail: ParsedMail; forwardedFor?: string; spam: ReturnType<typeof assessSpam> }[] = [];
   let pending = false;
   let folder = '';
   let stage = 'Connect';
@@ -357,8 +438,14 @@ export async function fetchImapPage(params: {
             } as unknown as ParsedMail;
             const parsedInternalDate = message.internalDate ? new Date(message.internalDate) : new Date();
             const safeInternalDate = Number.isFinite(parsedInternalDate.getTime()) ? parsedInternalDate : new Date();
+            const forwardedHeader = (parsed.headers || []).find(
+              (h: any) => String(h?.key || '').toLowerCase() === 'x-projectinbox-recipient'
+            );
+            const forwardedFor = forwardedHeader?.value
+              ? String(forwardedHeader.value).trim().toLowerCase()
+              : undefined;
             parsedItems.push({ uid: message.uid, folder, specialUse: folders[index].specialUse, validity, flags: message.flags || new Set(),
-              internalDate: safeInternalDate, mail,
+              internalDate: safeInternalDate, mail, forwardedFor,
               spam: assessSpam({ folder, specialUse:folders[index].specialUse,headers:parsed.headers,subject:parsed.subject }) });
           }
           if (parsedItems.length !== page.length) throw new Error(`Incomplete download from ${folder}; the page will be retried.`);
@@ -466,6 +553,7 @@ export async function fetchImapPage(params: {
       isOutgoing,
       messageId: mail.messageId,
       rawMessageId: mail.messageId,
+      forwardedFor: item.forwardedFor,
       spam: item.spam,
       folderRole: folderKind(item.folder, item.specialUse),
       inReplyTo: mail.inReplyTo,
@@ -596,6 +684,7 @@ export function normalizeRecipientList(value: unknown): string[] {
 
 export type SmtpSendParams = {
   config: MailServerConfig;
+  senderName?: string;
   to: string | string[];
   cc?: string | string[];
   bcc?: string | string[];
@@ -634,8 +723,13 @@ export function buildSmtpMailOptions(params: SmtpSendParams): Record<string, unk
     contentId: att.contentId,
     inline: att.inline,
   })));
+  const cleanSenderName = (params.senderName || '').replace(/[\r\n]+/g, ' ').trim();
+  const fromField =
+    cleanSenderName && cleanSenderName.toLowerCase() !== params.config.email.trim().toLowerCase()
+      ? { name: cleanSenderName, address: params.config.email }
+      : params.config.email;
   const mailOptions: Record<string, unknown> = {
-    from: params.config.email,
+    from: fromField,
     to: normalizeRecipientList(params.to).length ? normalizeRecipientList(params.to) : params.to,
     subject: params.subject,
     text: params.text,
@@ -743,16 +837,44 @@ export function createSmtpTransport(
 }
 
 /**
- * Sends an email via SMTP using Nodemailer.
+ * Sends an email via SMTP using Nodemailer, with automatic Zoho host fallback (smtppro <-> smtp)
+ * and STARTTLS port 587 fallback when implicit TLS 465 hits a transport/socket error.
  */
-export async function sendSmtpEmail(params: SmtpSendParams): Promise<{ success: boolean; messageId: string; envelope: any }> {
-  const transporter = createSmtpTransport(params.config);
+export async function sendSmtpEmail(params: SmtpSendParams): Promise<{ success: boolean; messageId: string; envelope: any; resolvedHost?: string; resolvedPort?: number }> {
+  const initialPort = params.config.smtpPort || 465;
+  const candidates: { host: string; port: number }[] = [{ host: params.config.smtpHost, port: initialPort }];
+  const altHost = alternateZohoSmtpHost(params.config.smtpHost);
+  if (altHost) candidates.push({ host: altHost, port: initialPort });
+  if (initialPort === 465) candidates.push({ host: params.config.smtpHost, port: 587 });
+  if (altHost && initialPort === 465) candidates.push({ host: altHost, port: 587 });
 
-  const info = await transporter.sendMail(buildSmtpMailOptions(params));
+  const mailOptions = buildSmtpMailOptions(params);
+  let lastError: any = null;
 
-  return {
-    success: true,
-    messageId: info.messageId,
-    envelope: info.envelope,
-  };
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const candidate = candidates[idx];
+    const transporter = createSmtpTransport({
+      ...params.config,
+      smtpHost: candidate.host,
+      smtpPort: candidate.port,
+    });
+    try {
+      const info = await transporter.sendMail(mailOptions);
+      return {
+        success: true,
+        messageId: info.messageId,
+        envelope: info.envelope,
+        resolvedHost: candidate.host,
+        resolvedPort: candidate.port,
+      };
+    } catch (err: any) {
+      lastError = err;
+      const retryable =
+        isZohoHostMismatchError(err) ||
+        /ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|proxy request failed|socket|TLS/i.test(String(err?.message || ''));
+      if (!retryable) break;
+    }
+  }
+
+  throw lastError;
 }

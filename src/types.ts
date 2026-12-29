@@ -27,6 +27,8 @@ export interface InboxAccount {
   zohoRegion?: 'com' | 'eu' | 'in' | 'com.au' | 'com.cn';
   errorDetail?: string;
   hasAppPassword?: boolean;
+  canServerSend?: boolean;
+  sendProvider?: 'cloudflare' | 'resend' | 'smtp' | 'gmail_oauth' | 'none';
   receivingMode?: 'mailbox' | 'routing';
   lastReceivedAt?: string;
   deliveryError?: string;

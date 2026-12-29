@@ -56,6 +56,45 @@ export async function verifyLiveMailConnection(params: {
   return await res.json();
 }
 
+export interface ResyncMailboxItem {
+  inboxId: string;
+  email: string;
+  ok: boolean;
+  mode: 'resend' | 'imap' | 'smtp' | 'cloudflare' | 'gmail_oauth';
+  repaired: boolean;
+  fetched: number;
+  message: string;
+}
+
+export interface ResyncMailboxesResponse {
+  success: boolean;
+  total: number;
+  healthy: number;
+  repaired: number;
+  fetched: number;
+  failures: string[];
+  results: ResyncMailboxItem[];
+  message?: string;
+}
+
+export async function resyncMailboxes(params: {
+  inboxId?: string;
+  repair?: boolean;
+} = {}): Promise<ResyncMailboxesResponse> {
+  const res = await fetch('/api/mail/resync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(errorData.message || `Resync failed: HTTP ${res.status}`);
+  }
+
+  return await res.json();
+}
+
 export async function fetchLiveMailboxThreads(params: {
   email: string;
   appPassword?: string;
@@ -67,6 +106,7 @@ export async function fetchLiveMailboxThreads(params: {
   role?: InboxRole;
   channel?: ChannelType;
   limit?: number;
+  force?: boolean;
 }): Promise<Thread[]> {
   const res = await fetch('/api/mail/fetch', {
     method: 'POST',

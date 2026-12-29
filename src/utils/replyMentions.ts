@@ -22,6 +22,88 @@ const PUBLIC_EMAIL_DOMAINS = new Set([
   'protonmail.com',
 ]);
 
+const RELAY_LOCAL_PARTS = new Set([
+  'shared',
+  'relay',
+  'forward',
+  'forwards',
+  'inbound',
+  'catchall',
+  'routing',
+]);
+
+const AUTOMATED_LOCAL_PARTS = new Set([
+  ...RELAY_LOCAL_PARTS,
+  'dmarc',
+  'posthog',
+  'ipinfo',
+  'noreply',
+  'no-reply',
+  'donotreply',
+  'do-not-reply',
+  'mailer-daemon',
+  'postmaster',
+  'bounce',
+  'bounces',
+  'notification',
+  'notifications',
+  'alert',
+  'alerts',
+  'waitlist',
+]);
+
+export function isForwardingRelayEmail(email?: string): boolean {
+  const local = (email || '').trim().toLowerCase().split('@')[0] || '';
+  return RELAY_LOCAL_PARTS.has(local);
+}
+
+export function isAutomatedOrRelayInbox(inbox?: Pick<InboxAccount, 'email' | 'role'> | null): boolean {
+  if (!inbox) return false;
+  const local = (inbox.email || '').trim().toLowerCase().split('@')[0] || '';
+  if (AUTOMATED_LOCAL_PARTS.has(local)) return true;
+  if ((inbox.role || '').toLowerCase() === 'notifications') return true;
+  return false;
+}
+
+export function isInboxSendCapable(inbox?: InboxAccount | null, gmailSendAs?: string[]): boolean {
+  if (!inbox) return false;
+  if (inbox.canServerSend) return true;
+  if (inbox.hasAppPassword || inbox.appPassword || inbox.zohoAppPassword) return true;
+  if (inbox.channel === 'cloudflare' || inbox.receivingMode === 'routing') return true;
+  if (gmailSendAs?.some((alias) => (alias || '').toLowerCase() === (inbox.email || '').toLowerCase())) return true;
+  return false;
+}
+
+/** Pick the best human-usable, send-capable inbox from a pool when no direct recipient match exists. */
+export function pickBestFallbackInbox(
+  pool: InboxAccount[],
+  gmailSendAs?: string[]
+): InboxAccount | undefined {
+  if (!pool || pool.length === 0) return undefined;
+  let best = pool[0];
+  let bestScore = -Infinity;
+  for (const inbox of pool) {
+    const email = (inbox?.email || '').trim().toLowerCase();
+    const [local = '', domain = ''] = email.split('@');
+    let score = 0;
+    if (isInboxSendCapable(inbox, gmailSendAs)) score += 100;
+    if (!isAutomatedOrRelayInbox(inbox)) score += 60;
+    if (!isForwardingRelayEmail(email)) score += 30;
+    if (domain && !PUBLIC_EMAIL_DOMAINS.has(domain)) score += 20;
+    if (['general', 'support', 'client', 'sales', 'communication'].includes((inbox.role || '').toLowerCase())) {
+      score += 10;
+    }
+    if (['yehuda', 'hello', 'support', 'contact', 'info', 'hi'].includes(local)) {
+      score += 8;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = inbox;
+    }
+  }
+  return best;
+}
+
 /** Returns targetMessage only when it actually belongs to thread (or one of its cross-inbox member threads); otherwise falls back to thread's own message. */
 function resolveTargetMessage(thread: Thread & { memberIds?: string[] }, targetMessage?: Message): Message | undefined {
   const threadMessages = thread.messages || [];
@@ -45,7 +127,46 @@ function resolveTargetMessage(thread: Thread & { memberIds?: string[] }, targetM
   );
 }
 
-/** Resolves the default inbox account to reply from based on the email address the message was sent to, strictly respecting the thread's project. */
+function buildSyntheticAliasInbox(
+  email: string,
+  carrier: InboxAccount | undefined,
+  threadProjectId: string | undefined,
+  override?: Partial<InboxAccount>
+): InboxAccount {
+  return {
+    ...(carrier || {
+      id: `sent-to-${email}`,
+      name: email.split('@')[0],
+      email,
+      channel: 'cloudflare',
+      role: 'general',
+      projectId: threadProjectId || 'default',
+      badgeColor: '#3B82F6',
+      unreadCount: 0,
+      status: 'connected' as const,
+      lastSyncedAt: new Date().toISOString(),
+    }),
+    id: `sent-to-${email}`,
+    name: email.split('@')[0],
+    email,
+    channel: 'cloudflare',
+    role: carrier?.role || 'general',
+    projectId: threadProjectId || carrier?.projectId || 'default',
+    badgeColor: carrier?.badgeColor || '#3B82F6',
+    unreadCount: 0,
+    status: 'connected',
+    appPassword: undefined,
+    zohoAppPassword: undefined,
+    hasAppPassword: false,
+    canServerSend: carrier?.canServerSend ?? true,
+    sendProvider: 'cloudflare',
+    receivingMode: 'routing',
+    lastSyncedAt: new Date().toISOString(),
+    ...override,
+  };
+}
+
+/** Resolves the default inbox account to reply from based on the email address the message was sent to, strictly respecting the thread's project unless the thread is an un-moved forwarded/backup copy explicitly addressed to another connected inbox. */
 export function resolveReplyInbox(
   thread: Thread,
   targetMessage: Message | undefined,
@@ -63,131 +184,217 @@ export function resolveReplyInbox(
   // 1. Identify the source message to reply to (guarded against stale messages from another thread/project)
   const source = resolveTargetMessage(thread, targetMessage);
 
-  // 2. Extract candidate recipient emails that the email was sent to
-  const candidateEmails: string[] = [];
+  // 2. Extract candidate recipient emails in priority order: To (or outgoing From) first, then Cc/Bcc
+  const primaryEmails: string[] = [];
+  const secondaryEmails: string[] = [];
+  const pushUnique = (list: string[], raw?: string) => {
+    const addr = (raw || '').trim().toLowerCase();
+    if (addr && addr.includes('@') && !list.includes(addr)) list.push(addr);
+  };
+
   if (source) {
     if (source.isOutgoing) {
-      if (source.from?.address) candidateEmails.push(source.from.address.trim().toLowerCase());
+      pushUnique(primaryEmails, source.from?.address);
     } else {
       if (Array.isArray(source.to)) {
-        for (const t of source.to) {
-          if (t?.address) candidateEmails.push(t.address.trim().toLowerCase());
-        }
+        for (const t of source.to) pushUnique(primaryEmails, t?.address);
       }
       if (Array.isArray(source.cc)) {
-        for (const c of source.cc) {
-          const parsed = parseAddress(c);
-          if (parsed.address) candidateEmails.push(parsed.address.trim().toLowerCase());
-        }
+        for (const c of source.cc) pushUnique(secondaryEmails, parseAddress(c).address);
       }
       if (Array.isArray(source.bcc)) {
-        for (const b of source.bcc) {
-          const parsed = parseAddress(b);
-          if (parsed.address) candidateEmails.push(parsed.address.trim().toLowerCase());
-        }
+        for (const b of source.bcc) pushUnique(secondaryEmails, parseAddress(b).address);
       }
     }
   }
+  const allCandidates = [...primaryEmails, ...secondaryEmails.filter((e) => !primaryEmails.includes(e))];
 
-  const findInPool = (pool: InboxAccount[]): InboxAccount | undefined => {
+  // Check if we already replied in this thread — strong signal of the identity used in this conversation
+  const latestOutgoing = [...(thread.messages || [])].reverse().find((m) => m.isOutgoing);
+  const latestOutgoingFrom = (latestOutgoing?.from?.address || '').trim().toLowerCase();
+
+  const matchExactInPool = (
+    addrs: string[],
+    pool: InboxAccount[],
+    opts: { skipRelays?: boolean } = {}
+  ): InboxAccount | undefined => {
+    const matches: InboxAccount[] = [];
+    for (const email of addrs) {
+      if (opts.skipRelays && isForwardingRelayEmail(email)) continue;
+      const found = pool.find((i) => (i?.email || '').toLowerCase() === email);
+      if (found && !matches.some((m) => m.id === found.id)) matches.push(found);
+    }
+    if (matches.length === 0) return undefined;
+    if (matches.length === 1) return matches[0];
+    // Multiple matching inboxes: prefer the one that matches our prior outgoing reply, source.inboxId, or send capability
+    if (latestOutgoingFrom) {
+      const prev = matches.find((m) => (m.email || '').toLowerCase() === latestOutgoingFrom);
+      if (prev) return prev;
+    }
+    if (source?.inboxId) {
+      const bySrc = matches.find((m) => m.id === source.inboxId);
+      if (bySrc) return bySrc;
+    }
+    const sendable = matches.find((m) => isInboxSendCapable(m, gmailSendAs));
+    return sendable || matches[0];
+  };
+
+  const findInPool = (pool: InboxAccount[], opts: { allowCrossProjectRescue?: boolean } = {}): InboxAccount | undefined => {
     if (pool.length === 0) return undefined;
 
-    // A. Match candidate email directly against pool
-    for (const email of candidateEmails) {
-      const exact = pool.find((i) => (i?.email || '').toLowerCase() === email);
-      if (exact) return exact;
+    // A1. Direct To (or outgoing From) exact match against non-relay inboxes in pool
+    const directPrimary = matchExactInPool(primaryEmails, pool, { skipRelays: true });
+    if (directPrimary) return directPrimary;
+
+    // A2. Cc/Bcc exact match against non-relay inboxes in pool
+    const directSecondary = matchExactInPool(secondaryEmails, pool, { skipRelays: true });
+    if (directSecondary) return directSecondary;
+
+    // Compute whether cross-project rescue is permitted for this thread (un-moved forwarded/backup copy)
+    const canRescueCrossProject = (() => {
+      if (!opts.allowCrossProjectRescue) return false;
+      const threadInbox = inboxes.find(
+        (i) => i.id === thread.inboxId || (i?.email && thread.inboxId && i.email.toLowerCase() === thread.inboxId.toLowerCase())
+      );
+      const manuallyMoved = Boolean(
+        thread.projectId &&
+          threadInbox &&
+          threadInbox.projectId &&
+          threadInbox.projectId !== thread.projectId
+      );
+      const threadInboxEmail = (threadInbox?.email || '').toLowerCase();
+      const threadInboxWasDirectlyAddressed =
+        Boolean(threadInboxEmail) &&
+        !isForwardingRelayEmail(threadInboxEmail) &&
+        allCandidates.includes(threadInboxEmail);
+      return !manuallyMoved && !threadInboxWasDirectlyAddressed;
+    })();
+
+    // A3. Cross-project rescue for forwarded/backup copies (e.g. a Refresh Queue or Self Esteem Trap email
+    // synced via backup Gmail in AIZER, or a Lilmod Labs email forwarded through shared@kenegdo.app).
+    // NEVER triggers when the user manually moved the thread to a new project (where threadInbox.projectId !== thread.projectId).
+    if (canRescueCrossProject && allCandidates.length > 0) {
+      const globalPrimary = matchExactInPool(primaryEmails, inboxes, { skipRelays: true });
+      if (globalPrimary) return globalPrimary;
+      const globalSecondary = matchExactInPool(secondaryEmails, inboxes, { skipRelays: true });
+      if (globalSecondary) return globalSecondary;
     }
 
-    // B. Match candidate email against Gmail Send-As aliases if pool has a Gmail inbox
+    // A4. Relay inbox exact match in pool (only if someone literally wrote directly to a relay like shared@)
+    const relayDirect =
+      matchExactInPool(primaryEmails, pool) || matchExactInPool(secondaryEmails, pool);
+    if (relayDirect) return relayDirect;
+
+    // B. Match candidate email sharing a custom domain of a pool inbox (never spoof public webmail domains like gmail.com)
+    const matchCustomDomainInPool = (domainPool: InboxAccount[], targetProjectId?: string): InboxAccount | undefined => {
+      const knownDomains = new Set(
+        domainPool
+          .map((i) => (i?.email ? i.email.split('@')[1]?.toLowerCase() : undefined))
+          .filter((d): d is string => typeof d === 'string' && d.length > 0 && !PUBLIC_EMAIL_DOMAINS.has(d))
+      );
+      for (const email of allCandidates) {
+        const domain = email.split('@')[1]?.toLowerCase();
+        if (domain && knownDomains.has(domain)) {
+          const carrier =
+            domainPool.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`) && isInboxSendCapable(i, gmailSendAs)) ||
+            domainPool.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
+            domainPool[0];
+          return buildSyntheticAliasInbox(email, carrier, targetProjectId || carrier?.projectId || thread.projectId);
+        }
+      }
+      return undefined;
+    };
+
+    const poolDomainAlias = matchCustomDomainInPool(pool, thread.projectId);
+    if (poolDomainAlias) return poolDomainAlias;
+    if (canRescueCrossProject && allCandidates.length > 0) {
+      const globalDomainAlias = matchCustomDomainInPool(inboxes);
+      if (globalDomainAlias) return globalDomainAlias;
+    }
+
+    // C. Match candidate email against verified Gmail Send-As aliases (preserving the alias address, not raw gmail.com)
     if (gmailSendAs && gmailSendAs.length > 0) {
-      for (const email of candidateEmails) {
+      for (const email of allCandidates) {
         if (gmailSendAs.some((alias) => (alias || '').toLowerCase() === email)) {
+          const exactInPool = pool.find((i) => (i?.email || '').toLowerCase() === email);
+          if (exactInPool) return exactInPool;
           const gmailInbox = pool.find((i) => i.channel === 'gmail');
-          if (gmailInbox) return gmailInbox;
+          if (gmailInbox) {
+            if ((gmailInbox.email || '').toLowerCase() === email) return gmailInbox;
+            return buildSyntheticAliasInbox(email, gmailInbox, thread.projectId, {
+              channel: 'gmail',
+              sendProvider: 'gmail_oauth',
+              canServerSend: false,
+            });
+          }
         }
       }
     }
 
-    // C. Match candidate email sharing a custom domain of a pool inbox (never spoof public webmail domains like gmail.com)
-    const knownDomains = new Set(
-      pool
-        .map((i) => (i?.email ? i.email.split('@')[1]?.toLowerCase() : undefined))
-        .filter((d): d is string => typeof d === 'string' && d.length > 0 && !PUBLIC_EMAIL_DOMAINS.has(d))
-    );
-    for (const email of candidateEmails) {
-      const domain = email.split('@')[1]?.toLowerCase();
-      if (domain && knownDomains.has(domain)) {
-        const carrier =
-          pool.find((i) => (i?.email || '').toLowerCase().endsWith(`@${domain}`)) ||
-          pool[0];
-        return {
-          ...carrier,
-          id: `sent-to-${email}`,
-          name: email.split('@')[0],
-          email,
-          channel: carrier?.channel || 'cloudflare',
-          role: carrier?.role || 'general',
-          projectId: thread.projectId || carrier?.projectId || 'default',
-          badgeColor: carrier?.badgeColor || '#3B82F6',
-          unreadCount: 0,
-          status: 'connected',
-          lastSyncedAt: new Date().toISOString(),
-        };
+    // D. Preserve the identity WE already used to reply earlier in this thread (within pool, or rescued cross-project if un-moved)
+    if (latestOutgoingFrom) {
+      const prevSender = pool.find((i) => (i?.email || '').toLowerCase() === latestOutgoingFrom);
+      if (prevSender && !isForwardingRelayEmail(prevSender.email)) return prevSender;
+      if (canRescueCrossProject) {
+        const globalPrevSender = inboxes.find((i) => (i?.email || '').toLowerCase() === latestOutgoingFrom);
+        if (globalPrevSender && !isForwardingRelayEmail(globalPrevSender.email)) return globalPrevSender;
       }
     }
 
-    // D. Match by message inboxId (e.g. BCC or mailing list delivery)
+    // E. Match by message inboxId (e.g. BCC or mailing list delivery)
     if (source?.inboxId) {
       const match = pool.find(
         (i) => i.id === source.inboxId || (i?.email && i.email.toLowerCase() === source.inboxId.toLowerCase())
       );
-      if (match) return match;
+      if (match && !isForwardingRelayEmail(match.email)) return match;
     }
 
-    // E. Match by thread inboxId
+    // F. Match by thread inboxId
     if (thread.inboxId) {
       const match = pool.find(
         (i) => i.id === thread.inboxId || (i?.email && i.email.toLowerCase() === thread.inboxId.toLowerCase())
       );
-      if (match) return match;
+      if (match && !isForwardingRelayEmail(match.email)) return match;
     }
 
-    // F. Check any incoming messages in the thread (newest to oldest)
+    // G. Check earlier incoming messages in the thread (newest to oldest)
     const incomingMessages = [...(thread.messages || [])].reverse().filter((m) => !m.isOutgoing);
     for (const msg of incomingMessages) {
-      for (const t of msg.to || []) {
-        if (!t?.address) continue;
-        const addr = t.address.trim().toLowerCase();
-        const match = pool.find((i) => (i?.email || '').toLowerCase() === addr);
-        if (match) return match;
-      }
+      const msgAddrs = [
+        ...(msg.to || []).map((t) => (t?.address || '').trim().toLowerCase()),
+        ...(msg.cc || []).map((c) => parseAddress(c).address.trim().toLowerCase()),
+      ].filter(Boolean);
+      const found = matchExactInPool(msgAddrs, pool, { skipRelays: true });
+      if (found) return found;
       if (msg.inboxId) {
         const match = pool.find(
           (i) => i.id === msg.inboxId || (i?.email && i.email.toLowerCase() === msg.inboxId.toLowerCase())
         );
-        if (match) return match;
+        if (match && !isForwardingRelayEmail(match.email)) return match;
       }
     }
 
-    // G. Check thread participants matching pool inbox email
-    for (const p of thread.participants || []) {
-      if (!p?.address) continue;
-      const addr = p.address.trim().toLowerCase();
-      const match = pool.find((i) => (i?.email || '').toLowerCase() === addr);
-      if (match) return match;
-    }
+    // H. Check thread participants matching pool inbox email
+    const participantAddrs = (thread.participants || [])
+      .map((p) => (p?.address || '').trim().toLowerCase())
+      .filter(Boolean);
+    const participantMatch = matchExactInPool(participantAddrs, pool, { skipRelays: true });
+    if (participantMatch) return participantMatch;
 
     return undefined;
   };
 
-  // When this thread's project has its own connected inboxes, ALWAYS stay within this project's inboxes
-  // so replies never silently send from another project's email address.
+  // When this thread's project has its own connected inboxes, stay within this project's inboxes
+  // (while rescuing un-moved forwarded/backup copies explicitly addressed to another connected inbox).
   if (ownProjectInboxes.length > 0) {
-    return findInPool(ownProjectInboxes) || ownProjectInboxes[0];
+    return (
+      findInPool(ownProjectInboxes, { allowCrossProjectRescue: true }) ||
+      pickBestFallbackInbox(ownProjectInboxes, gmailSendAs)
+    );
   }
 
   // Only when the thread's project has no dedicated inboxes yet, fall back across all connected inboxes.
-  return findInPool(inboxes) || inboxes[0];
+  return findInPool(inboxes) || pickBestFallbackInbox(inboxes, gmailSendAs);
 }
 
 /** The @token being typed at the caret. Names can include spaces; a newline or a second @ ends it. */

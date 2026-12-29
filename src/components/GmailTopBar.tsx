@@ -49,6 +49,7 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
     syncError,
     lastSyncTime,
     syncAllInboxes,
+    repairInbox,
     simulateIncomingMessage,
     googleUser,
     notificationsEnabled,
@@ -65,6 +66,8 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
   } = useInbox();
 
   const [isCoverageOpen, setIsCoverageOpen] = useState(false);
+  const [coverageActionMsg, setCoverageActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [fixingInboxId, setFixingInboxId] = useState<string | null>(null);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [isSearchOptionsOpen, setIsSearchOptionsOpen] = useState(false);
@@ -121,9 +124,43 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
         !routing &&
         i.hasAppPassword &&
         (!i.lastMailboxSyncAt || Date.now() - Date.parse(i.lastMailboxSyncAt) > 20 * 60000);
-      return Boolean(i.deliveryError || i.syncError || stale);
+      return Boolean(i.deliveryError || (!routing && (i.syncError || stale)) || i.status === 'error');
     })
   );
+
+  const handleSyncAndFixAll = async () => {
+    setCoverageActionMsg(null);
+    try {
+      const res = await syncAllInboxes({ force: true, repair: true });
+      if (res) {
+        setCoverageActionMsg({
+          ok: res.success,
+          text: res.success
+            ? `All ${res.healthy}/${res.total} accounts verified & synced${res.repaired ? ` (${res.repaired} fixed)` : ''}${res.fetched ? ` · ${res.fetched} new` : ''}.`
+            : `${res.healthy}/${res.total} healthy · ${res.failures.join(' • ')}`,
+        });
+      }
+    } catch (err: any) {
+      setCoverageActionMsg({ ok: false, text: err?.message || 'Sync & repair failed.' });
+    }
+  };
+
+  const handleFixSingleInbox = async (inboxId: string) => {
+    setFixingInboxId(inboxId);
+    setCoverageActionMsg(null);
+    try {
+      const res = await repairInbox(inboxId);
+      const item = res.results?.[0];
+      setCoverageActionMsg({
+        ok: res.success,
+        text: item ? `${item.email}: ${item.message}` : res.success ? 'Connection verified & fixed.' : 'Repair failed.',
+      });
+    } catch (err: any) {
+      setCoverageActionMsg({ ok: false, text: err?.message || 'Repair failed.' });
+    } finally {
+      setFixingInboxId(null);
+    }
+  };
 
   const formatSearchDate = (timestamp: string) => {
     try {
@@ -677,10 +714,10 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
         {/* Sync Button */}
         <button
           type="button"
-          onClick={() => syncAllInboxes()}
+          onClick={() => void syncAllInboxes({ force: true, repair: true })}
           disabled={isSyncing}
           className="w-10 h-10 rounded-full hover:bg-slate-200/80 flex items-center justify-center text-[#5f6368] hover:text-[#1f1f1f] transition cursor-pointer disabled:opacity-50"
-          title="Refresh / Sync all mailboxes"
+          title="Refresh / Sync & repair all mailboxes"
         >
           <RotateCw className={`w-5 h-5 ${isSyncing ? 'animate-spin text-blue-600' : ''}`} />
         </button>
@@ -803,7 +840,7 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  syncAllInboxes();
+                  void syncAllInboxes({ force: true, repair: true });
                 }}
                 disabled={isSyncing}
                 className="flex items-center gap-1.5 p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-[#1f1f1f] transition cursor-pointer disabled:opacity-50"
@@ -932,6 +969,18 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
               </div>
             )}
 
+            {coverageActionMsg && (
+              <div
+                className={`mt-3 p-3 rounded-2xl border text-xs font-medium ${
+                  coverageActionMsg.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-amber-50 border-amber-300 text-amber-900'
+                }`}
+              >
+                {coverageActionMsg.text}
+              </div>
+            )}
+
             <p className="mt-3 text-xs text-slate-700 leading-relaxed font-medium">
               Domain mail arrives even when this tab is closed. Saved mailbox connections are verified in the background. Google Sign-In needs this page open and periodically requires reconnection.
             </p>
@@ -943,7 +992,21 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
                   !routing &&
                   inbox.hasAppPassword &&
                   (!inbox.lastMailboxSyncAt || Date.now() - Date.parse(inbox.lastMailboxSyncAt) > 20 * 60000);
-                const hasError = Boolean(inbox.deliveryError || inbox.syncError || stale);
+                const issueText =
+                  inbox.deliveryError ||
+                  (!routing ? inbox.syncError : undefined) ||
+                  (stale ? 'Background check overdue — click Fix to resync now.' : undefined);
+                const hasError = Boolean(issueText || inbox.status === 'error');
+                const sendLabel =
+                  inbox.sendProvider === 'resend'
+                    ? 'Resend outbound'
+                    : inbox.sendProvider === 'smtp'
+                    ? `${inbox.channel === 'zoho' ? 'Zoho' : 'SMTP'} outbound`
+                    : inbox.sendProvider === 'cloudflare'
+                    ? 'Cloudflare outbound'
+                    : inbox.channel === 'gmail'
+                    ? 'Gmail outbound'
+                    : 'Outbound check needed';
 
                 return (
                   <div
@@ -954,29 +1017,48 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
                       <span className="font-bold text-[#1f1f1f] truncate">
                         {inbox.email}
                       </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                          hasError
-                            ? 'bg-amber-100 text-amber-900'
-                            : 'bg-emerald-100 text-emerald-900'
-                        }`}
-                      >
-                        {hasError ? 'Attention' : 'Healthy'}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleFixSingleInbox(inbox.id)}
+                          disabled={fixingInboxId === inbox.id || isSyncing}
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
+                            hasError
+                              ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                              : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {fixingInboxId === inbox.id ? 'Checking…' : hasError ? 'Fix & Resync' : 'Check'}
+                        </button>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            hasError
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'bg-emerald-100 text-emerald-900'
+                          }`}
+                        >
+                          {hasError ? 'Attention' : 'Healthy'}
+                        </span>
+                      </div>
                     </div>
                     <p className="text-[11px] text-slate-600 font-medium">
                       {routing
-                        ? `Domain routing · Last received: ${
-                            inbox.lastReceivedAt ? new Date(inbox.lastReceivedAt).toLocaleString() : 'No delivery recorded yet'
+                        ? `Cloudflare routing · ${sendLabel} · Last received: ${
+                            inbox.lastReceivedAt ? new Date(inbox.lastReceivedAt).toLocaleString() : 'Ready'
                           }`
                         : inbox.hasAppPassword
-                        ? `Background sync · Last check: ${
+                        ? `Background sync · ${sendLabel} · Last check: ${
                             inbox.lastMailboxSyncAt ? new Date(inbox.lastMailboxSyncAt).toLocaleString() : 'Not checked yet'
                           }`
                         : inbox.channel === 'gmail'
                         ? 'Google Sign-In · Active in this browser'
                         : 'No verified connection'}
                     </p>
+                    {issueText && (
+                      <p className="text-[11px] text-amber-800 font-medium break-words">
+                        {issueText}
+                      </p>
+                    )}
                   </div>
                 );
               })}
@@ -985,12 +1067,12 @@ export const GmailTopBar: React.FC<GmailTopBarProps> = ({
             <div className="mt-5 pt-4 border-t border-slate-200 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => syncAllInboxes()}
+                onClick={() => void handleSyncAndFixAll()}
                 disabled={isSyncing}
                 className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold text-[#1f1f1f] hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <RotateCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-blue-600' : ''}`} />
-                <span>{isSyncing ? 'Syncing...' : 'Sync All'}</span>
+                <span>{isSyncing ? 'Syncing & Fixing…' : 'Sync & Fix All'}</span>
               </button>
               <button
                 type="button"

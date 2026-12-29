@@ -23,7 +23,7 @@ import { RichTextEditor, type MentionAnchor, type RichTextEditorRef } from './Ri
 import { AiSuggestionDrawer } from './AiSuggestionDrawer';
 import { cleanFormatText } from '../utils/cleanFormatter';
 import { splitRecipientAddresses as splitAddresses } from '../utils/recipientAddresses';
-import { appendAddress, hasSendableContent } from '../utils/replyMentions';
+import { appendAddress, hasSendableContent, pickBestFallbackInbox } from '../utils/replyMentions';
 import { plainTextFromHtml } from '../utils/emailFormatting';
 import { formatScheduleLabel } from '../utils/scheduledMail';
 import { ScheduleSendButton } from './ScheduleSendButton';
@@ -42,6 +42,8 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
     projects,
     inboxes,
     selectedProjectId,
+    selectedInboxId,
+    gmailSendAs,
     sendNewMessage,
     scheduleNewMessage,
     scheduleReply,
@@ -110,12 +112,15 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
         return;
       }
       if (!fromInboxId || !availableInboxes.some((i) => i.id === fromInboxId)) {
-        setFromInboxId(availableInboxes[0].id);
+        const activeSidebarInbox =
+          selectedInboxId !== 'all' ? availableInboxes.find((i) => i.id === selectedInboxId) : undefined;
+        const best = activeSidebarInbox || pickBestFallbackInbox(availableInboxes, gmailSendAs) || availableInboxes[0];
+        setFromInboxId(best.id);
       }
     } else if (fromInboxId && !replyThreadId) {
       setFromInboxId('');
     }
-  }, [projectId, availableInboxes, fromInboxId, replyThreadId, inboxes]);
+  }, [projectId, availableInboxes, fromInboxId, replyThreadId, inboxes, selectedInboxId, gmailSendAs]);
 
   useEffect(() => {
     if (selectedProjectId !== 'all') {
@@ -281,7 +286,25 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
 
   if (!isOpen) return null;
 
-  const currentInbox = inboxes.find((i) => i.id === fromInboxId);
+  const currentInbox =
+    inboxes.find((i) => i.id === fromInboxId) ||
+    (fromInboxId.startsWith('sent-to-')
+      ? {
+          id: fromInboxId,
+          name: fromInboxId.replace(/^sent-to-/, '').split('@')[0],
+          email: fromInboxId.replace(/^sent-to-/, ''),
+          channel: 'cloudflare' as const,
+          role: 'general',
+          projectId,
+          badgeColor: '#3B82F6',
+          unreadCount: 0,
+          status: 'connected' as const,
+          canServerSend: true,
+          sendProvider: 'cloudflare' as const,
+          receivingMode: 'routing' as const,
+          lastSyncedAt: new Date().toISOString(),
+        }
+      : undefined);
   const isLiveProvider = canSendFromInbox(currentInbox);
 
   const handleDiscardDraft = () => {
@@ -638,6 +661,11 @@ export const NewMessageModal: React.FC<NewMessageModalProps> = ({ isOpen, onClos
                       {inbox.email} ({inbox.channel.toUpperCase()} · {inbox.role})
                     </option>
                   ))}
+                  {fromInboxId && !availableInboxes.some((i) => i.id === fromInboxId) && currentInbox && (
+                    <option value={currentInbox.id}>
+                      {currentInbox.email} ({currentInbox.channel.toUpperCase()})
+                    </option>
+                  )}
                 </select>
                 {currentInbox && (
                   <ChannelBadge

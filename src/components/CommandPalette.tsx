@@ -145,10 +145,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
       {
         id: 'sync',
-        label: 'Sync all inboxes',
+        label: 'Sync & fix all inboxes',
         icon: RotateCw,
         run: () => {
-          syncAllInboxes();
+          void syncAllInboxes({ force: true, repair: true });
           onClose();
         },
       },

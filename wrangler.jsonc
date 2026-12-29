@@ -30,8 +30,9 @@
   "vars": {
     "ENVIRONMENT": "production",
     "CLEF_TRIAGE_MODE": "shadow",
+    "CLOUDFLARE_SENDING_DOMAINS": "aizer.app,ashwoodcapitalmanagement.com,getclickandcopy.com,getrefreshqueue.com,kenegdo.app,missioncriticalpodcast.com,refreshqueue.com,theselfesteemtrap.com,yehudazahler.com",
     "FORWARD_EMAIL": "aizerkenegdoapp@gmail.com",
-    "FORWARD_EMAIL_BY_DOMAIN": "{\"getclickandcopy.com\":\"yehudazahler@gmail.com\",\"kenegdo.app\":\"yehudazahler@gmail.com\",\"yehudazahler.com\":\"yehudazahler@gmail.com\",\"missioncriticalpodcast.com\":\"yehudazahler@gmail.com\",\"ashwoodcapitalmanagement.com\":\"yehudazahler@gmail.com\"}"
+    "FORWARD_EMAIL_BY_DOMAIN": "{\"getclickandcopy.com\":\"yehudazahler@gmail.com\",\"getrefreshqueue.com\":\"yehudazahler@gmail.com\",\"kenegdo.app\":\"yehudazahler@gmail.com\",\"refreshqueue.com\":\"yehudazahler@gmail.com\",\"theselfesteemtrap.com\":\"yehudazahler@gmail.com\",\"yehudazahler.com\":\"yehudazahler@gmail.com\",\"missioncriticalpodcast.com\":\"yehudazahler@gmail.com\",\"ashwoodcapitalmanagement.com\":\"yehudazahler@gmail.com\"}"
   },
   "send_email": [
     { "name": "EMAIL" }

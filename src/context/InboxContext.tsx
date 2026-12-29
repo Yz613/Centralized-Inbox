@@ -5,7 +5,7 @@ import { getSpamStatus } from '../utils/spam';
 import { isThreadTrashed, withTrashedTag } from '../utils/trash';
 import { getLatestEligibleThread } from '../utils/latestEmail';
 import { fetchLiveGmailThreads, sendGmailEmail, gmailRelayBody, listGmailSendAs, syncGmailThreadAction } from '../services/gmailApi';
-import { fetchLiveMailboxThreads, sendLiveMailMessage, persistMessageToD1, fetchStableStoredThreads, fetchMailRevision, parseMailRevision, saveGmailPage } from '../services/mailApi';
+import { fetchLiveMailboxThreads, resyncMailboxes, type ResyncMailboxesResponse, sendLiveMailMessage, persistMessageToD1, fetchStableStoredThreads, fetchMailRevision, parseMailRevision, saveGmailPage } from '../services/mailApi';
 import { shouldPollMailboxFromTab } from '../utils/mailboxPolling';
 import type { User } from 'firebase/auth';
 import { serializeStartupThreads } from '../utils/startupCache';
@@ -182,7 +182,8 @@ interface InboxContextType {
   }) => InboxAccount;
   updateInbox: (inboxId: string, updates: Partial<InboxAccount>) => void;
   removeInbox: (inboxId: string) => void;
-  syncAllInboxes: () => Promise<void>;
+  syncAllInboxes: (options?: { force?: boolean; repair?: boolean }) => Promise<ResyncMailboxesResponse | void>;
+  repairInbox: (inboxId?: string) => Promise<ResyncMailboxesResponse>;
   simulateIncomingMessage: (targetInboxId?: string) => void;
   snoozeThread: (threadId: string, durationMs: number) => void;
   snoozeThreadUntil: (threadId: string, untilIso: string) => void;
@@ -1809,12 +1810,28 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIsGoogleConnected(false);
   }, []);
 
-  const syncAllInboxes = useCallback(async () => {
+  const syncAllInboxes = useCallback(async (options?: { force?: boolean; repair?: boolean }): Promise<ResyncMailboxesResponse | void> => {
     if (syncRunningRef.current) return;
     syncRunningRef.current = true;
     setIsSyncing(true);
+    const force = Boolean(options?.force);
+    const repair = options?.repair !== false;
+    if (force) setSyncError(null);
     const failures: string[] = [];
+    let resyncSummary: ResyncMailboxesResponse | undefined;
     try {
+      if (force) {
+        // Run server-side resync & auto-repair across all routing, Cloudflare, Zoho, Resend, and IMAP accounts
+        try {
+          resyncSummary = await resyncMailboxes({ repair });
+          if (resyncSummary.failures?.length) {
+            failures.push(...resyncSummary.failures);
+          }
+        } catch (error: any) {
+          failures.push(error?.message || 'Server resync failed');
+        }
+      }
+
       const queue = [...inboxes];
       const concurrency = Math.min(3, Math.max(1, queue.length));
       const runWorker = async () => {
@@ -1822,6 +1839,8 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const inbox = queue.shift();
           if (!inbox) return;
           if (inbox.hasAppPassword || inbox.appPassword || inbox.zohoAppPassword) {
+            // When force=true, /api/mail/resync already synced mailbox-mode IMAP accounts server-side
+            if (force) continue;
             // Routing inboxes get mail through Email Routing; the background job handles their mailbox history.
             if (!shouldPollMailboxFromTab(inbox)) continue;
             try {
@@ -1854,12 +1873,28 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
       await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
       await refreshStoredMail();
-      if (failures.length) setSyncError(failures.join(' • '));
+      if (failures.length) {
+        setSyncError(failures.join(' • '));
+      } else {
+        setSyncError(null);
+      }
+      return resyncSummary;
     } finally {
       syncRunningRef.current = false;
       setIsSyncing(false);
     }
   }, [inboxes, isGoogleConnected, googleUser, refreshStoredMail]);
+
+  const repairInbox = useCallback(async (inboxId?: string): Promise<ResyncMailboxesResponse> => {
+    const res = await resyncMailboxes({ inboxId, repair: true });
+    await refreshStoredMail();
+    if (res.success) {
+      setSyncError(null);
+    } else if (res.failures?.length) {
+      setSyncError(res.failures.join(' • '));
+    }
+    return res;
+  }, [refreshStoredMail]);
   const syncCallbackRef = useRef(syncAllInboxes);
   syncCallbackRef.current = syncAllInboxes;
   useEffect(() => {
@@ -1902,6 +1937,13 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             id: reply.fromInboxId,
             email: customEmail,
             name: customEmail.split('@')[0],
+            channel: 'cloudflare',
+            appPassword: undefined,
+            zohoAppPassword: undefined,
+            hasAppPassword: false,
+            canServerSend: true,
+            sendProvider: 'cloudflare',
+            receivingMode: 'routing',
           };
         }
       }
@@ -1926,8 +1968,17 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const pwd = targetInbox?.appPassword || targetInbox?.zohoAppPassword;
       const canGmail = isGoogleConnected && Boolean(googleUser?.email);
-      const sendsFromDomain = (targetInbox?.channel === 'cloudflare' || targetInbox?.id.startsWith('sent-to-')) && !pwd && !targetInbox?.hasAppPassword;
-      if (!pwd && !targetInbox?.hasAppPassword && !canGmail && !sendsFromDomain) {
+      const isSynthetic = Boolean(targetInbox?.id.startsWith('sent-to-'));
+      const hasStoredCreds = !isSynthetic && Boolean(pwd || targetInbox?.hasAppPassword);
+      const sendsFromDomain =
+        !hasStoredCreds &&
+        Boolean(
+          targetInbox?.canServerSend ||
+            targetInbox?.channel === 'cloudflare' ||
+            targetInbox?.receivingMode === 'routing' ||
+            isSynthetic
+        );
+      if (!hasStoredCreds && !canGmail && !sendsFromDomain) {
         return {
           success: false,
           error: 'Sign in with Gmail to send from this inbox. Cloudflare receive is free; Gmail Sign-In is the free send path.',
@@ -1960,7 +2011,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const canSendAs = Boolean(
         targetInbox?.email && gmailSendAs.includes(targetInbox.email.toLowerCase())
       );
-      const sentViaGmail = !sendsFromDomain && !pwd && !targetInbox?.hasAppPassword && canGmail;
+      const sentViaGmail = !sendsFromDomain && !hasStoredCreds && canGmail;
       const fromEmail = sentViaGmail
         ? canSendAs
           ? targetInbox!.email
@@ -2013,7 +2064,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
 
       const dispatch = async () => {
-            if (pwd || targetInbox?.hasAppPassword || sendsFromDomain) {
+            if (hasStoredCreds || sendsFromDomain) {
               const isZoho = targetInbox?.channel === 'zoho' || (targetInbox?.email || '').toLowerCase().includes('zoho');
               const zohoHost = targetInbox?.zohoRegion ? `smtp.zoho.${targetInbox.zohoRegion}` : 'smtp.zoho.com';
               const sent = await sendLiveMailMessage({
@@ -2148,8 +2199,15 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const threadId = `thread-${Date.now()}`;
       const pwd = targetInbox?.appPassword || targetInbox?.zohoAppPassword;
       const canGmail = isGoogleConnected && Boolean(googleUser?.email);
-      const sendsFromDomain = targetInbox?.channel === 'cloudflare' && !pwd && !targetInbox?.hasAppPassword;
-      if (!pwd && !targetInbox?.hasAppPassword && !canGmail && !sendsFromDomain) {
+      const hasStoredCreds = Boolean(pwd || targetInbox?.hasAppPassword);
+      const sendsFromDomain =
+        !hasStoredCreds &&
+        Boolean(
+          targetInbox?.canServerSend ||
+            targetInbox?.channel === 'cloudflare' ||
+            targetInbox?.receivingMode === 'routing'
+        );
+      if (!hasStoredCreds && !canGmail && !sendsFromDomain) {
         return {
           success: false,
           error: 'Sign in with Gmail to send from this inbox. Cloudflare receive is free; Gmail Sign-In is the free send path.',
@@ -2171,7 +2229,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const canSendAs = Boolean(
         targetInbox?.email && gmailSendAs.includes(targetInbox.email.toLowerCase())
       );
-      const sentViaGmail = !sendsFromDomain && !pwd && !targetInbox?.hasAppPassword && canGmail;
+      const sentViaGmail = !sendsFromDomain && !hasStoredCreds && canGmail;
       const fromEmail = sentViaGmail
         ? canSendAs
           ? targetInbox!.email
@@ -2242,7 +2300,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       const dispatch = async () => {
-            if (pwd || targetInbox?.hasAppPassword || sendsFromDomain) {
+            if (hasStoredCreds || sendsFromDomain) {
               const isZoho = targetInbox?.channel === 'zoho' || (targetInbox?.email || '').toLowerCase().includes('zoho');
               const zohoHost = targetInbox?.zohoRegion ? `smtp.zoho.${targetInbox.zohoRegion}` : 'smtp.zoho.com';
               const sent = await sendLiveMailMessage({
@@ -2782,10 +2840,11 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const canSendFromInbox = useCallback(
     (inbox?: InboxAccount | null) => {
       if (!inbox) return isGoogleConnected;
-      if (inbox.channel === 'cloudflare') return true;
+      if (inbox.canServerSend) return true;
+      if (inbox.channel === 'cloudflare' || inbox.receivingMode === 'routing') return true;
       return Boolean(inbox.appPassword || inbox.zohoAppPassword || inbox.hasAppPassword) || isGoogleConnected;
     },
-    [isGoogleConnected, refreshStoredMail]
+    [isGoogleConnected]
   );
 
   const snoozeThread = useCallback((threadId: string, durationMs: number) => {
@@ -3432,6 +3491,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updateInbox,
       removeInbox,
       syncAllInboxes,
+      repairInbox,
       simulateIncomingMessage,
       snoozeThread,
       snoozeThreadUntil,
@@ -3540,6 +3600,7 @@ export const InboxProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updateInbox,
       removeInbox,
       syncAllInboxes,
+      repairInbox,
       simulateIncomingMessage,
       snoozeThread,
       snoozeThreadUntil,

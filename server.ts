@@ -790,7 +790,7 @@ app.post('/api/mail/fetch', async (req, res) => {
 // Real SMTP Email Sending Endpoint
 app.post('/api/mail/send', async (req, res) => {
   try {
-    const { email, password, appPassword, smtpHost, smtpPort, to, cc, bcc, subject, body, text, html, inReplyTo, references, attachments } = req.body;
+    const { email, senderName, password, appPassword, smtpHost, smtpPort, to, cc, bcc, subject, body, text, html, inReplyTo, references, attachments } = req.body;
     const pwd = password || appPassword;
     if (!email || !pwd || !to) {
       return res.status(400).json({ success: false, message: 'Missing required sending parameters (email, password, to)' });
@@ -808,6 +808,7 @@ app.post('/api/mail/send', async (req, res) => {
         smtpHost: host,
         smtpPort: port,
       },
+      senderName,
       to,
       cc,
       bcc,

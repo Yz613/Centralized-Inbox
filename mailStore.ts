@@ -293,13 +293,88 @@ export async function saveMailThreads(
   const now = new Date().toISOString();
   const touchedThreadIds: string[] = [];
 
+  // Skip backup-forwarded IMAP copies (tagged with X-ProjectInbox-Recipient by our own Worker)
+  // when that RFC Message-ID is already saved in any inbox; otherwise recover them into the original recipient inbox.
+  const forwardedMessageIds = new Set<string>();
+  const forwardedTargetEmails = new Set<string>();
+  for (const thread of threads) {
+    for (const m of thread.messages || []) {
+      if (!m.forwardedFor) continue;
+      forwardedTargetEmails.add(m.forwardedFor.toLowerCase());
+      if (m.messageId) {
+        for (const variant of lookupVariants(m.messageId)) forwardedMessageIds.add(variant.toLowerCase());
+      }
+    }
+  }
+  const existingGlobalRfcIds = new Set<string>();
+  if (forwardedMessageIds.size > 0) {
+    const allRfc = Array.from(forwardedMessageIds);
+    for (let i = 0; i < allRfc.length; i += LOOKUP_CHUNK_SIZE) {
+      const chunk = allRfc.slice(i, i + LOOKUP_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = await db
+        .prepare(`SELECT message_id FROM messages WHERE LOWER(message_id) IN (${placeholders})`)
+        .bind(...chunk)
+        .all<{ message_id: string }>();
+      for (const r of rows.results || []) {
+        const norm = normalizeRfcMessageId(r.message_id);
+        if (norm) existingGlobalRfcIds.add(norm);
+      }
+    }
+  }
+  const forwardedInboxByEmail = new Map<string, { id: string; project_id: string; channel: string; role: string }>();
+  if (forwardedTargetEmails.size > 0) {
+    const emails = Array.from(forwardedTargetEmails);
+    const placeholders = emails.map(() => '?').join(',');
+    const rows = await db
+      .prepare(`SELECT id, project_id, email, channel, role FROM inboxes WHERE LOWER(email) IN (${placeholders})`)
+      .bind(...emails)
+      .all<any>();
+    for (const r of rows.results || []) {
+      const e = String(r.email || '').toLowerCase();
+      if (e && !forwardedInboxByEmail.has(e)) forwardedInboxByEmail.set(e, r);
+    }
+  }
+
+  const effectiveThreads: UnifiedThread[] = [];
+  for (const rawThread of threads) {
+    const keptMessages = (rawThread.messages || []).filter((m) => {
+      if (!m.forwardedFor) return true;
+      const norm = normalizeRfcMessageId(m.messageId);
+      return !(norm && existingGlobalRfcIds.has(norm));
+    });
+    if (keptMessages.length === 0) continue;
+    const forwardedEmail = keptMessages.find((m) => m.forwardedFor)?.forwardedFor?.toLowerCase();
+    const targetInbox = forwardedEmail ? forwardedInboxByEmail.get(forwardedEmail) : undefined;
+    if (targetInbox && targetInbox.id !== rawThread.inboxId) {
+      effectiveThreads.push({
+        ...rawThread,
+        inboxId: targetInbox.id,
+        projectId: targetInbox.project_id,
+        channel: targetInbox.channel,
+        inboxRole: targetInbox.role,
+        messages: keptMessages.map((m) => ({
+          ...m,
+          inboxId: targetInbox.id,
+          projectId: targetInbox.project_id,
+          channel: targetInbox.channel,
+          inboxRole: targetInbox.role,
+        })),
+      });
+    } else {
+      effectiveThreads.push(
+        keptMessages.length === rawThread.messages.length ? rawThread : { ...rawThread, messages: keptMessages }
+      );
+    }
+  }
+
   // Map both raw ids and normalized RFC Message-IDs -> thread_id without scanning the whole inbox table
   const known = new Map<string, string>();
   const tombstoned = new Set<string>();
   const knownThreadMeta = new Map<string, { projectId: string; participantsJson: string | null; tagsJson: string | null }>();
 
   const candidatesByInbox = new Map<string, Set<string>>();
-  for (const thread of threads) {
+  for (const thread of effectiveThreads) {
     if (!candidatesByInbox.has(thread.inboxId)) candidatesByInbox.set(thread.inboxId, new Set());
     const bucket = candidatesByInbox.get(thread.inboxId)!;
     for (const m of thread.messages || []) {
@@ -350,7 +425,7 @@ export async function saveMailThreads(
 
   // Also fetch project_id and participants_json for any already-existing threads (both matched by RFC ref and by thread.id)
   const existingThreadIds = Array.from(
-    new Set([...known.values(), ...threads.map((t) => t.id)].filter(Boolean))
+    new Set([...known.values(), ...effectiveThreads.map((t) => t.id)].filter(Boolean))
   );
   for (let i = 0; i < existingThreadIds.length; i += 80) {
     const chunk = existingThreadIds.slice(i, i + 80);
@@ -368,7 +443,7 @@ export async function saveMailThreads(
     }
   }
 
-  for (const thread of threads) {
+  for (const thread of effectiveThreads) {
     const key = (id: string) => `${thread.inboxId}:${id}`;
     const lookupKnown = (id?: string | null): string | undefined => {
       if (!id) return undefined;

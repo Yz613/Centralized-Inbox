@@ -84,14 +84,36 @@ export function areMessagesDuplicate(a: Message, b: Message): boolean {
   return false;
 }
 
+function isGmailCopyOfCustomDomainMessage(m: Message): boolean {
+  if (m.channel !== 'gmail' || m.isOutgoing) return false;
+  const toAddrs = (m.to || []).map((t) => (t?.address || '').trim().toLowerCase()).filter((a) => a.includes('@'));
+  if (toAddrs.length === 0) return false;
+  return !toAddrs.some((a) => a.endsWith('@gmail.com') || a.endsWith('@googlemail.com'));
+}
+
 export function mergeDuplicateMessages(a: Message, b: Message): Message {
   const aIsPending = a.id.startsWith('msg-pending-');
   const bIsPending = b.id.startsWith('msg-pending-');
   if (aIsPending && !bIsPending) return mergeDuplicateMessages(b, a);
 
-  const hasRealMsgId = Boolean(normalizeMessageId(a.messageId)) || !normalizeMessageId(b.messageId);
-  const preferred = hasRealMsgId ? a : b;
-  const secondary = hasRealMsgId ? b : a;
+  const aIsGmailBackup = isGmailCopyOfCustomDomainMessage(a);
+  const bIsGmailBackup = isGmailCopyOfCustomDomainMessage(b);
+  const aIsDirect = a.id.startsWith('inbound-msg-') || !aIsGmailBackup;
+  const bIsDirect = b.id.startsWith('inbound-msg-') || !bIsGmailBackup;
+
+  let preferred: Message;
+  let secondary: Message;
+  if (aIsDirect && !bIsDirect) {
+    preferred = a;
+    secondary = b;
+  } else if (bIsDirect && !aIsDirect) {
+    preferred = b;
+    secondary = a;
+  } else {
+    const hasRealMsgId = Boolean(normalizeMessageId(a.messageId)) || !normalizeMessageId(b.messageId);
+    preferred = hasRealMsgId ? a : b;
+    secondary = hasRealMsgId ? b : a;
+  }
 
   const preferredHasFullTo = preferred.to?.some((t) => t.address && t.address.includes('@'));
   const secondaryHasFullTo = secondary.to?.some((t) => t.address && t.address.includes('@'));
@@ -230,10 +252,22 @@ export function collapseCrossInboxDuplicates(threads: Thread[]): CrossInboxThrea
     group.push(thread);
     groups.set(root, group);
   });
+  const threadSourceRank = (t: Thread): number => {
+    const incoming = [...(t.messages || [])].reverse().find((m) => !m.isOutgoing);
+    if (incoming && isGmailCopyOfCustomDomainMessage(incoming)) return 0;
+    if (t.id.startsWith('inbound-thread-')) return 3;
+    if (t.channel !== 'gmail') return 2;
+    return 1;
+  };
   return [...groups.values()].map((group) => {
     const primary = [...group].sort((a, b) => {
-      const byTime = Date.parse(b.lastMessageTimestamp) - Date.parse(a.lastMessageTimestamp);
-      if (byTime) return byTime;
+      const timeA = Date.parse(a.lastMessageTimestamp) || 0;
+      const timeB = Date.parse(b.lastMessageTimestamp) || 0;
+      // Forwarded backup copies often arrive a few seconds after direct delivery; prefer the direct inbox over a backup copy.
+      if (Math.abs(timeB - timeA) > 120_000) return timeB - timeA;
+      const rankDiff = threadSourceRank(b) - threadSourceRank(a);
+      if (rankDiff !== 0) return rankDiff;
+      if (timeB !== timeA) return timeB - timeA;
       return a.id < b.id ? -1 : 1;
     })[0];
     const messages = dedupedMessages(group);

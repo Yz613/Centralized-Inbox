@@ -70,7 +70,9 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
     setEditingProject,
     setEditingInbox,
     deleteProject,
+    isSyncing,
     syncAllInboxes,
+    repairInbox,
     importBatchThreads,
     setSelectedProjectId,
     setSelectedInboxId,
@@ -151,6 +153,7 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
   // Testing individual existing inbox
   const [testingInboxId, setTestingInboxId] = useState<string | null>(null);
   const [inboxTestResults, setInboxTestResults] = useState<Record<string, { success: boolean; message: string }>>({});
+  const [syncAllBanner, setSyncAllBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   if (!isOpen) return null;
 
@@ -293,65 +296,61 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
     setActiveTab('list');
   };
 
+  const handleSyncAllAndRepair = async () => {
+    setSyncAllBanner(null);
+    try {
+      const res = await syncAllInboxes({ force: true, repair: true });
+      if (res) {
+        setSyncAllBanner({
+          ok: res.success,
+          text: res.success
+            ? `All ${res.healthy}/${res.total} mailboxes verified & synced${res.repaired ? ` (${res.repaired} fixed)` : ''}${res.fetched ? ` · ${res.fetched} new messages` : ''}.`
+            : `${res.healthy}/${res.total} healthy · ${res.failures.join(' • ')}`,
+        });
+      }
+    } catch (e: any) {
+      setSyncAllBanner({ ok: false, text: e?.message || 'Sync & repair failed.' });
+    }
+  };
+
   const handleTestExistingInbox = async (inbox: InboxAccount) => {
     setTestingInboxId(inbox.id);
     try {
       const pwd = inbox.appPassword || inbox.zohoAppPassword;
-      if (pwd || inbox.hasAppPassword) {
-        const isZoho = inbox.channel === 'zoho' || inbox.email.toLowerCase().includes('@zoho');
-        const regionObj = ZOHO_REGIONS.find((r) => r.id === inbox.zohoRegion) || ZOHO_REGIONS[0];
-        const defaultImap = isZoho ? regionObj.imap : 'imap.gmail.com';
-        const defaultSmtp = isZoho ? regionObj.smtp : 'smtp.gmail.com';
-
-        const res = await verifyLiveMailConnection({
-          email: inbox.email,
-          inboxId: inbox.id,
-          appPassword: pwd || '',
-          imapHost: inbox.imapHost || defaultImap,
-          imapPort: inbox.imapPort || 993,
-          smtpHost: inbox.smtpHost || defaultSmtp,
-          smtpPort: inbox.smtpPort || 465,
-        });
-
-        if (res.smtp.success) {
-          const isImapDown = !res.imap.success;
-          const msg = isImapDown
-            ? `✅ Outbound SMTP verified (${res.smtp.latencyMs || 80}ms). Inbound routed live via Cloudflare.`
-            : `✅ IMAP (${res.imap.totalMessages} msgs) & SMTP verified! Latency: ${res.imap.latencyMs}ms`;
+      if (pwd || inbox.hasAppPassword || inbox.canServerSend || inbox.channel === 'cloudflare' || inbox.receivingMode === 'routing') {
+        const res = await repairInbox(inbox.id);
+        const item = res.results?.[0];
+        if (res.success && item?.ok) {
           setInboxTestResults((prev) => ({
             ...prev,
             [inbox.id]: {
               success: true,
-              message: msg,
+              message: `✅ ${item.message}`,
             },
           }));
-          updateInbox(inbox.id, { status: 'connected', errorDetail: undefined });
         } else {
           setInboxTestResults((prev) => ({
             ...prev,
             [inbox.id]: {
               success: false,
-              message: res.smtp.message || res.imap.message || 'Verification failed',
+              message: item?.message || res.failures?.[0] || 'Verification failed',
             },
           }));
-          updateInbox(inbox.id, { status: 'error', errorDetail: res.smtp.message });
         }
       } else if (isGoogleConnected) {
         setInboxTestResults((prev) => ({
           ...prev,
           [inbox.id]: {
             success: true,
-            message: inbox.channel === 'cloudflare'
-              ? `Receive is live via Cloudflare. Send uses Gmail (${googleUser?.email || 'connected'}).`
-              : 'Gmail OAuth 2.0 active with valid session.',
+            message: 'Gmail OAuth 2.0 active with valid session.',
           },
         }));
       } else {
         setInboxTestResults((prev) => ({
           ...prev,
           [inbox.id]: {
-            success: true,
-            message: 'Local sandbox connection verified.',
+            success: false,
+            message: 'No outbound credentials configured yet. Sign in with Gmail or add an App Password.',
           },
         }));
       }
@@ -625,11 +624,12 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() => syncAllInboxes()}
-                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                    disabled={isSyncing}
+                    onClick={() => void handleSyncAllAndRepair()}
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shadow-xs disabled:opacity-60"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Sync All Mailboxes</span>
+                    <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                    <span>{isSyncing ? 'Syncing & Fixing…' : 'Sync & Fix All'}</span>
                   </button>
                   <button
                     type="button"
@@ -641,6 +641,18 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {syncAllBanner && (
+                <div
+                  className={`p-2.5 rounded-lg border text-xs font-medium ${
+                    syncAllBanner.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-200'
+                      : 'bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-200'
+                  }`}
+                >
+                  {syncAllBanner.text}
+                </div>
+              )}
 
               {/* Connected Mailbox Summary Stats Grid */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -777,9 +789,11 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
                       <div className="space-y-2">
                         {projInboxes.map((inbox) => {
                           const hasAppPwd = Boolean(inbox.appPassword || inbox.zohoAppPassword || inbox.hasAppPassword);
-                          const sendsFromDomain = inbox.channel === 'cloudflare' && !hasAppPwd;
+                          const sendsFromDomain =
+                            !hasAppPwd &&
+                            Boolean(inbox.canServerSend || inbox.channel === 'cloudflare' || inbox.receivingMode === 'routing');
                           const sendAsVerified = canSendAsInbox(inbox.email);
-                          const isLiveOauth = isGoogleConnected && !hasAppPwd;
+                          const isLiveOauth = isGoogleConnected && !hasAppPwd && !sendsFromDomain;
                           const testResult = inboxTestResults[inbox.id];
 
                           return (
@@ -805,14 +819,19 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
                                           ({inbox.email})
                                         </span>
                                       )}
-                                      {hasAppPwd ? (
+                                      {inbox.sendProvider === 'resend' ? (
+                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 flex items-center gap-1">
+                                          <ShieldCheck className="w-2.5 h-2.5 text-emerald-600" />
+                                          RESEND SEND READY
+                                        </span>
+                                      ) : hasAppPwd ? (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 flex items-center gap-1">
                                           <ShieldCheck className="w-2.5 h-2.5 text-emerald-600" />
                                           SMTP SEND READY
                                         </span>
                                       ) : sendsFromDomain ? (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                                          SENDS AS THIS ADDRESS
+                                          CLOUDFLARE SEND READY
                                         </span>
                                       ) : sendAsVerified ? (
                                         <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
@@ -850,10 +869,20 @@ export const AccountManagerModal: React.FC<AccountManagerModalProps> = ({
                                     type="button"
                                     onClick={() => handleTestExistingInbox(inbox)}
                                     disabled={testingInboxId === inbox.id}
-                                    className="px-2 py-1 text-[11px] bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 rounded font-medium flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                                    className={`px-2 py-1 text-[11px] rounded font-medium flex items-center gap-1 transition cursor-pointer disabled:opacity-50 ${
+                                      inbox.status === 'error' || inbox.errorDetail || inbox.deliveryError
+                                        ? 'bg-amber-500 hover:bg-amber-600 text-white'
+                                        : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200'
+                                    }`}
                                   >
                                     <RefreshCw className={`w-3 h-3 ${testingInboxId === inbox.id ? 'animate-spin' : ''}`} />
-                                    <span>Test</span>
+                                    <span>
+                                      {testingInboxId === inbox.id
+                                        ? 'Fixing…'
+                                        : inbox.status === 'error' || inbox.errorDetail || inbox.deliveryError
+                                        ? 'Fix & Test'
+                                        : 'Test'}
+                                    </span>
                                   </button>
 
                                   <button

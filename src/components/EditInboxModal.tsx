@@ -17,7 +17,7 @@ const BADGE_COLORS = [
 ];
 
 export const EditInboxModal: React.FC = () => {
-  const { editingInbox, setEditingInbox, updateInbox, removeInbox, projects } = useInbox();
+  const { editingInbox, setEditingInbox, updateInbox, removeInbox, repairInbox, projects } = useInbox();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<InboxRole>('general');
@@ -84,11 +84,18 @@ export const EditInboxModal: React.FC = () => {
         smtpPort,
       });
       if (res.success || res.smtp?.success) {
+        if (!newAppPassword.trim() && !imapHost.trim() && !smtpHost.trim()) {
+          void repairInbox(editingInbox.id).catch(() => {});
+        } else {
+          updateInbox(editingInbox.id, { status: 'connected', errorDetail: undefined, deliveryError: undefined });
+        }
         setTestResult({
           ok: true,
           msg: res.imap?.success
-            ? `IMAP & SMTP verified (${res.imap.totalMessages ?? 0} msgs)`
-            : 'SMTP verified!',
+            ? res.imap.totalMessages !== undefined
+              ? `IMAP & SMTP verified (${res.imap.totalMessages} msgs)`
+              : res.smtp?.message || 'Connection verified!'
+            : res.smtp?.message || 'SMTP verified!',
         });
       } else {
         setTestResult({
